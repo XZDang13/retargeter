@@ -418,7 +418,7 @@ Human-side pre-filter:
 
 | metric                                                    | default threshold        | source        |
 |-----------------------------------------------------------|--------------------------|---------------|
-| `env_contact` / `env_support` (§5a)                       | any                      | ours          |
+| `env_contact` / `env_support` (§5a)                       | warn any, reject > 0.1 s | ours          |
 | unexplained unsupported time (§5a)                        | warn > 0 (no reject)     | ours          |
 | human penetration below the local floor (§5a)             | feet 4 cm, body 8 cm, ≥ 25 ms (warn only) | ours |
 | root jerk                                                 | > 50 m/s³                | PHUMA         |
@@ -431,17 +431,17 @@ truth):
 
 | group     | metric                                                      | warn > / reject >   |
 |-----------|-------------------------------------------------------------|---------------------|
-| tracking  | mean / p95 target position error (after scaling)            | 8 / 10 cm; 20 / 25 cm |
+| tracking  | mean / p95 target position error (after scaling)            | 8 / 15 cm; 20 / 30 cm |
 | tracking  | link orientation error p95                                  | 45° (warn only)     |
 | limits    | joint position beyond limits (frames); joint jumps; teleports | 0 (reject)        |
 | limits    | joint velocity over the URDF limit                          | any frame / peak 1.25× |
 | limits    | joint acceleration / effort-limited acceleration, held 50 ms | 1.0× / 1.25×       |
-| contact   | foot skate excess over the human's (p95)                    | 0.08 / 0.10 m/s     |
-| contact   | foot float p95; ground penetration                          | 3 / 4 cm; 2 / 2.5 cm |
-| collision | self-collision penetration (capsules)                       | 2 / 2.5 cm          |
-| dynamics  | unexplained wrench, held 0.1 s (supported; in flight)       | 0.25 / 0.30; 0.40 / 0.80 |
-| dynamics  | ZMP outside the support, held 0.3 s                         | 6 / 8 cm            |
-| dynamics  | weight on the hands (fingertip patch), held 0.1 s           | 0.5 / ≥ 0.7 mg      |
+| contact   | foot skate excess over the human's (p95)                    | 0.08 / 0.15 m/s     |
+| contact   | foot float p95; ground penetration                          | 3 / 5 cm; 2 / 2.5 cm |
+| collision | self-collision penetration (capsules)                       | 2 / 3 cm            |
+| dynamics  | unexplained wrench, held 0.1 s (supported; in flight)       | 0.25 / 0.40; 0.40 / 0.90 |
+| dynamics  | ZMP outside the support, held 0.3 s                         | 6 / 12 cm           |
+| dynamics  | weight on the hands (fingertip patch), held 0.1 s           | 0.5 / 0.8 mg        |
 | dynamics  | wrist torque over effort limit, held 50 ms                  | recorded, not judged |
 | dynamics  | torque over effort limit, held 50 ms                        | recorded, not judged |
 | boundary  | start tilt; end stability margin                            | warn only           |
@@ -1054,7 +1054,7 @@ retargeter/
     stored BONES-SEED metrics (older validator run): about +1,100 accepted on 29 DoF, +1,000 on 23 DoF.
   - Kept: `dyn_residual_max` 0.30 (return falls steadily past it: 0.90 at 0.25-0.30, 0.86 at 0.30-0.35), ZMP,
     skate, self-collision (0.025-0.04 gains 13 clips, one failing; the policy simulates self-collision), and
-    `tracking_pos_mean` 0.10 (user's call): it rejects 36 floor poses alone (sitting between the heels, head on the
+    `tracking_pos_mean` 0.10 (user's call; 0.15 since 2026-11-23, below): it rejects 36 floor poses alone (sitting between the heels, head on the
     floor, tripod) that the G1 cannot reach but whose robot versions track (32 good). The policy cannot judge
     fidelity, and 12-20 cm mean error is a visibly different motion.
   - Floor sitting was environment contact (fixed the same day): generated "sitting on the floor" and "kneeling
@@ -1069,6 +1069,37 @@ retargeter/
     hands-and-knees move (knees 8 cm over the toes) lose them.
   - Not caught: holding a bridge on feet and shoulders (4 clips, accepted, always falls; start tilt 80°, hand load
     0.65, waist torque 1.3x). No threshold separates them; torque ratios over 1x are common in tracked clips.
+- Rejected clips against a zero-shot policy (2026-11-23; user: many rejected clips execute with good returns).
+  3,674 generated clips (MotionGraph `gen/rejcheck`: 1,674 floor, 2,000 dynamic), played by a full-library policy
+  that never trained on generated clips (3 seeds); "tracked" = no fall and return >= the accepted clips' 10th
+  percentile. Accepted: return 0.931 floor / 0.946 dynamic; rejected 0.757 / 0.880, of which 459 return >= 0.9 and
+  250 floor clips < 0.8. Re-scoring single rules looser:
+  - `zmp_outside_max` rejects from 0.12 m (was 0.08): +7 floor / +15 dynamic clips, no falls, tracked 0.71 / 0.87.
+  - Then the rest (user: relax them too), each bound set where the clips it alone rejects stop tracking:
+    `dyn_residual_max` 0.30 -> 0.40 (alone at 0.31-0.40: 1 % falls, return 0.87 floor / 0.90 dynamic; past ~0.45
+    floor clips fall), `self_collision_max` 0.025 -> 0.03 (0.026-0.03: return 0.91, no falls; beyond, floor
+    clips fall), `dyn_flight_residual_max` 0.80 -> 0.90, `hand_load_max` 0.69 -> 0.80 (13 floor clips at 0.70-1.0
+    tracked; the test-split failures start at 0.70), `foot_skate_excess` 0.10 -> 0.15, `foot_float_p95` 0.04 ->
+    0.05, `tracking_pos_p95` 0.25 -> 0.30, and environment contact / support from any frame to more than 0.1 s
+    (new `env_contact_seconds` / `env_support_seconds`; the frame counts warn). Unchanged, as no clip is rejected
+    by them alone and their rejects mostly fail (return 0.32-0.53): joint velocity, acceleration and jumps, ground
+    penetration. All changes of the day together: 2,488 -> 2,876 of 3,674 accepted (floor 0.60 -> 0.72, dynamic
+    0.74 -> 0.84); the clips added by the second step return 0.87 floor / 0.90 dynamic with 1 % falls and 7 of 270
+    poor (return < 0.7 or falls in half the runs; accepted before: 10 of 2,488). Ten of them re-run through
+    `retarget offline` are all accepted. They track a little worse than the clips accepted before (tracked 0.54 /
+    0.63 against 0.90), so the bounds now separate "will not track" rather than "tracks as well as the rest".
+  - `tracking_pos_mean` alone rejects 94 floor clips (kneeling, all fours: whole families such as `allfoursup`,
+    `updowndog`, `catcow`, `kneelrepeat`) that track better than the accepted ones (0.94, tracked 0.97). Cause,
+    from goal against robot link positions: the knee goals lie 9-11 cm below the floor. The generated people sink
+    their knee joints 10-12 cm under the floor (captured kneeling: -0.4 to +11 cm), and the G1 cannot fold as low
+    as the scaled person when sitting on its heels even on captured clips (pelvis ~8 cm higher; captured
+    `kneeling_loop` 0.091, `sit_on_heels_loop` 0.085). The robot rests its knee caps on the floor (6.5 cm), so the
+    whole body sits 8-11 cm above its goals: removing a common per-frame lift halves the kneeling error
+    (0.112 -> 0.056), but not on all fours (0.116 -> 0.102; there the pelvis matches and only the sunken knees
+    and the torso pitch differ). Lifting only the sub-floor goals to the floor removes little (0.112 -> 0.098).
+    Rejects from 0.15 now (user's call, was 0.10): +92 floor clips (return 0.94, tracked 0.97, one poor), and
+    two of the 94 stay rejected (`superman` 0.21, `allfoursrepeat` 0.16). A floor-aware metric (minus the lift the floor forces)
+    was the alternative; it would not have rescued the all-fours clips.
 
 ## 15. Open questions
 

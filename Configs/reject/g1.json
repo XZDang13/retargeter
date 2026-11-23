@@ -8,8 +8,13 @@
 // jumps, teleports, non-finite values) and penetrations beyond half a centimetre still fail.
 {
   "human": [
-    { "metric": "env_contact_frames",     "max": 0,    "severity": "reject" },
-    { "metric": "env_support_frames",     "max": 0,    "severity": "reject" },
+    // Environment contact / support (a part resting on something above the floor). Any frame warns; more than 0.1 s
+    // fails (2026-11-23, was any frame): brief flags are contact noise, and the generated clips rejected by them
+    // alone tracked zero-shot (9 clips, return 0.87-0.99, no falls). Seconds, so it does not depend on the source rate.
+    { "metric": "env_contact_frames",     "max": 0,    "severity": "warn" },
+    { "metric": "env_support_frames",     "max": 0,    "severity": "warn" },
+    { "metric": "env_contact_seconds",    "max": 0.10, "severity": "reject", "precision": 0.01 },
+    { "metric": "env_support_seconds",    "max": 0.10, "severity": "reject", "precision": 0.01 },
     // Unexplained unsupported time (ZMP > 6 cm outside the support for runs of >= 0.3 s that no environment part
     // explains), in seconds so it does not depend on the source rate. Brief excursions are possible for a real
     // person and a robot alike (the point-mass ZMP is only an estimate); after the contact fixes the 128-clip sample
@@ -35,9 +40,13 @@
   ],
   "robot": [
     { "metric": "tracking_pos_mean",           "max": 0.08,  "severity": "warn" },
-    { "metric": "tracking_pos_mean",           "max": 0.10,  "severity": "reject" },
+    // Rejects from 0.15 (2026-11-23, was 0.10): kneeling and all-fours clips reach 0.09-0.14 with a correct robot
+    // motion (knee caps on the floor, the body ~10 cm above its goals: the G1 cannot sit as low on its heels, and
+    // generated people sink their knees 10-12 cm into the floor); the 94 generated clips it alone rejected tracked
+    // zero-shot (return 0.94, tracked 0.97). DESIGN §14.
+    { "metric": "tracking_pos_mean",           "max": 0.15,  "severity": "reject" },
     { "metric": "tracking_pos_p95",            "max": 0.20,  "severity": "warn" },
-    { "metric": "tracking_pos_p95",            "max": 0.25,  "severity": "reject" },
+    { "metric": "tracking_pos_p95",            "max": 0.30,  "severity": "reject" },  // was 0.25 (2026-11-23)
     { "metric": "tracking_rot_p95_deg",        "max": 45,    "severity": "warn" },
     { "metric": "limit_violation_frames",      "max": 0,     "severity": "reject" },
     // Joint speed over the URDF limit: any frame warns, a peak 25 % over fails.
@@ -48,22 +57,27 @@
     // Robot minus human planted-part slide speed, p95 (m/s). Turning jogs reach 0.05-0.08 from 20-60 ms slides at
     // touchdown / toe-off (~5 mm each); sustained skating is well beyond.
     { "metric": "foot_skate_excess",           "max": 0.08,  "severity": "warn" },
-    { "metric": "foot_skate_excess",           "max": 0.10,  "severity": "reject" },
+    // Rejects from 0.15 (2026-11-23, was 0.10): the 4 generated clips it alone rejected at 0.11-0.19 tracked.
+    { "metric": "foot_skate_excess",           "max": 0.15,  "severity": "reject" },
     { "metric": "foot_skate_p95",              "max": 0.15,  "severity": "warn" },
     { "metric": "foot_float_p95",              "max": 0.03,  "severity": "warn" },
-    { "metric": "foot_float_p95",              "max": 0.04,  "severity": "reject" },
+    { "metric": "foot_float_p95",              "max": 0.05,  "severity": "reject" },  // was 0.04 (2026-11-23)
     { "metric": "ground_penetration_max",      "max": 0.02,  "severity": "warn" },
     { "metric": "ground_penetration_max",      "max": 0.025, "severity": "reject" },
     // Measured on capsules fitted to the link meshes, which approximate the surface to ~1 cm (sample max 0.013).
     { "metric": "self_collision_max",          "max": 0.02,  "severity": "warn" },
-    { "metric": "self_collision_max",          "max": 0.025, "severity": "reject" },
+    // Rejects from 0.03 (2026-11-23, was 0.025): clips it alone rejected at 0.026-0.03 tracked (return 0.91, no
+    // falls); from 0.03 the floor clips start to fall.
+    { "metric": "self_collision_max",          "max": 0.03,  "severity": "reject" },
     { "metric": "start_tilt_deg",              "max": 20,    "severity": "warn" },
     { "metric": "end_stability_margin",        "min": -0.03, "severity": "warn" },
     // Dynamics (DESIGN §6): values held for a window (dynamics_*_window), so single noisy frames do not count.
     // Feasibility = CoM support (residual, ZMP) and joint velocity / acceleration limits. Joint torques are
     // recorded (torque_ratio_*) but not judged.
     { "metric": "dyn_residual_max",            "max": 0.25,  "severity": "warn" },
-    { "metric": "dyn_residual_max",            "max": 0.30,  "severity": "reject" },
+    // Rejects from 0.40 (2026-11-23, was 0.30): the clips it alone rejected at 0.31-0.40 do not fall (1 %) but
+    // track a little worse than accepted ones (return 0.87 floor / 0.90 dynamic); past ~0.45 floor clips fall.
+    { "metric": "dyn_residual_max",            "max": 0.40,  "severity": "reject" },
     // Warn on the top ~5 % (sample p90 0.15, p95 0.18); 0.10 warned on 30 % of clips.
     { "metric": "dyn_residual_p95",            "max": 0.20,  "severity": "warn" },
     // In flight (no ground contact) the residual is a CoM not falling ballistically, partly inherent to uniform
@@ -71,21 +85,26 @@
     // (2026-11-20, was 0.5): on 1,212 generated clips benchmarked with a tracking policy, those it alone flagged at
     // 0.5-0.9 all tracked (return 0.87-0.93, no falls), and from 0.9 they fail (return 0.57-0.64; fast runs, jumps).
     { "metric": "dyn_flight_residual_max",     "max": 0.40,  "severity": "warn" },
-    { "metric": "dyn_flight_residual_max",     "max": 0.80,  "severity": "reject" },
-    // ZMP outside the support, held 0.3 s (m). Sample p95 0.036, p99 0.053.
+    // Rejects from 0.90 since 2026-11-23 (3,674 generated clips: alone at 0.81-0.9 return 0.90; from 1.0 falls rise).
+    { "metric": "dyn_flight_residual_max",     "max": 0.90,  "severity": "reject" },
+    // ZMP outside the support, held 0.3 s (m). Sample p95 0.036, p99 0.053. Rejects from 0.12 (2026-11-23, was
+    // 0.08): on 3,674 generated clips benchmarked zero-shot with a tracking policy, the 22 it alone rejected at
+    // 0.08-0.12 tracked (return 0.88 floor / 0.93 dynamic, no falls); from about 0.12 the clips fail.
     { "metric": "zmp_outside_max",             "max": 0.06,  "severity": "warn" },
-    { "metric": "zmp_outside_max",             "max": 0.08,  "severity": "reject" },
+    { "metric": "zmp_outside_max",             "max": 0.12,  "severity": "reject" },
     { "metric": "joint_acc_ratio_max",         "max": 1.0,   "severity": "warn" },
     { "metric": "joint_acc_ratio_max",         "max": 1.25,  "severity": "reject" },
     // Hand support: share of the weight on the hands (held 0.1 s; a hand bears on a 1.5 cm patch at its fingertips,
     // dynamics_hand_contact_radius). The rubber hands cannot balance the body on that patch, and the wrists (5 Nm in
     // pitch / yaw) cannot hold it: test-split clips a tracking policy failed throughout (9 burpees, 2 handstands)
-    // carry 0.70-1.17 mg on the hands; tracked clips p90 0.57. Rejects from 0.70 mg (0.699 rounds to 0.70 > 0.69);
+    // carry 0.70-1.17 mg on the hands; tracked clips p90 0.57. Rejected from 0.70 mg until 2026-11-23;
     // it also takes 32 of 706 tracked hand-support clips (sitting with the arms behind / in front), which the policy
     // tracks only by moving the load off the hands. Wrist torque (wrist_torque_ratio_max) is recorded, not judged:
     // over 2.5x it would take 246 tracked clips.
     { "metric": "hand_load_max",               "max": 0.5,   "severity": "warn" },
-    { "metric": "hand_load_max",               "max": 0.69,  "severity": "reject" }
+    // Rejects from 0.81 mg since 2026-11-23: the 13 generated floor clips it alone rejected at 0.70-1.0 mg tracked
+    // zero-shot (return 0.89, no falls). The test-split failures above start at 0.70, so some of them now pass this rule.
+    { "metric": "hand_load_max",               "max": 0.80,  "severity": "reject" }
   ],
   // Parameters of the metrics themselves.
   "parameters": {

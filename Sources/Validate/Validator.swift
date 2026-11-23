@@ -212,6 +212,8 @@ public struct Validator: Sendable {
         let envContact = (0..<contacts.frameCount).map { f in (0..<G).contains { contacts.envContact[f * G + $0] } }
         report.record("env_contact_frames", Double(envContact.filter { $0 }.count), ranges: runs(envContact))
         report.record("env_support_frames", Double(contacts.envSupport.filter { $0 }.count), ranges: runs(contacts.envSupport))
+        report.record("env_contact_seconds", Double(envContact.filter { $0 }.count) / fps)
+        report.record("env_support_seconds", Double(contacts.envSupport.filter { $0 }.count) / fps)
         let unexplained = (0..<contacts.frameCount).map { contacts.unsupported[$0] && !envContact[$0] && !contacts.envSupport[$0] }
         report.record("unsupported_frames", Double(unexplained.filter { $0 }.count), ranges: runs(unexplained))
         report.record("unsupported_seconds", Double(unexplained.filter { $0 }.count) / fps)
