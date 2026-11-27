@@ -236,11 +236,11 @@ struct TeleopCommand {
                             }
                             if live == nil {
                                 let t0 = monotonicSeconds()
+                                let geometry = try RobotGeometry(robot: model, pointsFile: directory + "/mesh_points.npz")
                                 let retargeter = try HumanRetargeter(device: device, robot: model, mapping: mapping,
-                                                                     surface: surface, skeleton: skeleton)
+                                                                     surface: surface, skeleton: skeleton, geometry: geometry)
                                 let fixedLag = lag > 0 ? FixedLagSolver(
-                                    offline: try OfflineSolver(device: device, setup: retargeter.setup,
-                                                               geometry: try RobotGeometry(robot: model, pointsFile: directory + "/mesh_points.npz")),
+                                    offline: try OfflineSolver(device: device, setup: retargeter.setup, geometry: geometry),
                                     slots: slots, lag: lag, sweeps: lagSweeps, tickRate: lagRate > 0 ? lagRate : nil) : nil
                                 live = try LiveRetargeter(retargeter: retargeter, slots: slots,
                                                           velocityLimits: validator.velocityLimits, fixedLag: fixedLag)

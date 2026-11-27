@@ -87,6 +87,19 @@ public struct RobotGeometry: Sendable {
         }
     }
 
+    /// The leg a link belongs to: 1 left, 2 right, 0 neither (hip, knee, ankle and toe links by name).
+    public static func legSide(_ robot: RobotModel, _ link: Int) -> Int32 {
+        let name = robot.links[link].name
+        guard ["hip", "knee", "ankle", "toe"].contains(where: name.contains) else { return 0 }
+        return name.hasPrefix("left_") ? 1 : name.hasPrefix("right_") ? 2 : 0
+    }
+
+    /// Whether a collision pair joins the left leg to the right one.
+    public static func isLegPair(_ robot: RobotModel, _ a: Int, _ b: Int) -> Bool {
+        let sa = legSide(robot, a), sb = legSide(robot, b)
+        return sa != 0 && sb != 0 && sa != sb
+    }
+
     public static func fitCapsuleForDiagnostics(_ points: [Vec3], radiusPercentile: Double) -> Capsule? {
         fitCapsule(points, radiusPercentile: radiusPercentile)
     }

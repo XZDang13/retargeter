@@ -129,11 +129,11 @@ public final class ViewerApp: Sendable {
         }
         let mapping = try RetargetMapping.load(file: repository + "/Configs/mappings/soma77_\(name).json")
         let directory = repository + "/assets/robots/unitree_g1/" + (name == "g1_29dof" ? "g1_29_dof" : "g1_23_dof")
+        let geometry = try RobotGeometry(robot: model, pointsFile: directory + "/mesh_points.npz")
         context.retargeters[name] = try HumanRetargeter(device: device, robot: model, mapping: mapping,
-                                                        surface: context.surface, skeleton: skeleton)
+                                                        surface: context.surface, skeleton: skeleton, geometry: geometry)
         context.offline[name] = try OfflineRetargeter(
-            device: device, robot: model, mapping: mapping, surface: context.surface, skeleton: skeleton,
-            geometry: try RobotGeometry(robot: model, pointsFile: directory + "/mesh_points.npz"))
+            device: device, robot: model, mapping: mapping, surface: context.surface, skeleton: skeleton, geometry: geometry)
     }
 
     /// SMPL-family parameter file (by extension).

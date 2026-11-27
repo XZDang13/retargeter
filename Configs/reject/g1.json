@@ -69,6 +69,11 @@
     // Rejects from 0.03 (2026-11-23, was 0.025): clips it alone rejected at 0.026-0.03 tracked (return 0.91, no
     // falls); from 0.03 the floor clips start to fall.
     { "metric": "self_collision_max",          "max": 0.03,  "severity": "reject" },
+    // Between the two legs, stricter (2026-11-27): side steps and crossovers ran the feet and knees into each other
+    // by up to 3-4 cm under the general bound. Both solvers keep the legs 1 cm apart, so any overlap is one they could
+    // not avoid (a full crossover past the G1's hip range).
+    { "metric": "self_collision_legs_max",     "max": 0.005, "severity": "warn" },
+    { "metric": "self_collision_legs_max",     "max": 0.015, "severity": "reject" },
     { "metric": "start_tilt_deg",              "max": 20,    "severity": "warn" },
     { "metric": "end_stability_margin",        "min": -0.03, "severity": "warn" },
     // Dynamics (DESIGN §6): values held for a window (dynamics_*_window), so single noisy frames do not count.

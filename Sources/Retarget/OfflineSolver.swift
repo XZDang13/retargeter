@@ -93,9 +93,10 @@ public final class OfflineSolver {
             }.filter { outer[$0] != nil }
         }
         let leftHand = hand("left"), rightHand = hand("right")
+        let legMargin = setup.mapping.offline.legCollisionMargin
         let candidates = geometry.collisionPairs.filter { a, b in
             guard let ca = outer[a], let cb = outer[b] else { return false }
-            return RobotGeometry.penetration(ca, rest[a], cb, rest[b]) < -margin
+            return RobotGeometry.penetration(ca, rest[a], cb, rest[b]) < -(margin + (RobotGeometry.isLegPair(robot, a, b) ? legMargin : 0))
         }
         func isHandPair(_ a: Int, _ b: Int) -> Bool {
             (leftHand.contains(a) && rightHand.contains(b)) || (leftHand.contains(b) && rightHand.contains(a))
@@ -334,6 +335,7 @@ public final class OfflineSolver {
             .buffer("armTargets", try device.makeBuffer(armTargets)),
             .buffer("linkSegment", try device.makeBuffer(linkSegment)),
             .buffer("medianRadius", try device.makeBuffer(geometry.capsules.map { Float($0?.radius ?? 0) })),
+            .buffer("linkLeg", try device.makeBuffer(robot.links.indices.map { RobotGeometry.legSide(robot, $0) })),
         ]
         let weightArguments: [KernelArgument] = [
             .value("sweepIterations", UInt32(o.iterations)),
@@ -343,6 +345,7 @@ public final class OfflineSolver {
             .value("rootVelocityWeight", Float(o.rootVelocity)), .value("groundWeight", Float(o.ground)),
             .value("groundMargin", Float(o.groundMargin)), .value("collisionWeight", Float(o.collision)),
             .value("collisionMargin", Float(o.collisionMargin)), .value("collisionBand", Float(o.collisionBand)),
+            .value("legCollisionMargin", Float(o.legCollisionMargin)),
         ]
         let dynamicsArguments: [KernelArgument] = [
             .value("smoothLinks", smoothLinks),

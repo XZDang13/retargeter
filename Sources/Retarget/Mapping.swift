@@ -51,6 +51,13 @@ public struct RetargetMapping: Sendable {
         public var branchHysteresis = 0.5
         public var branchDwell = 0.2
         public var branchKeep = 1.0
+        /// Self-collision between the legs (GPU solver; `Kernels/retarget_ik_group.slang`): one row per left-right
+        /// leg link pair, kept `collisionMargin` (m) apart with a barrier of this weight that sets in over
+        /// `collisionBand` before it; 0: off. The realtime solve had none, and in side steps and crossovers it
+        /// followed the person's feet into each other (scaled spacing 0-3 cm).
+        public var collision = 0.0
+        public var collisionMargin = 0.0
+        public var collisionBand = 0.03
     }
 
     public struct Offline: Sendable {
@@ -78,6 +85,9 @@ public struct RetargetMapping: Sendable {
         public var contactRamp = 0.1
         public var collision = 100.0
         public var collisionMargin = 0.0
+        /// Extra clearance (m) between the two legs on top of `collisionMargin`: touching feet and knees look wrong
+        /// (and are, on a real robot) where touching hands and body do not.
+        public var legCollisionMargin = 0.0
         /// Smooth onset of the self-collision push over this distance (m) before the margin.
         public var collisionBand = 0.03
         public var rootAcceleration = 60.0
@@ -177,6 +187,9 @@ public struct RetargetMapping: Sendable {
             solver.branchHysteresis = s["branch_hysteresis"]?.double ?? solver.branchHysteresis
             solver.branchKeep = s["branch_keep"]?.double ?? solver.branchKeep
             solver.branchDwell = s["branch_dwell"]?.double ?? solver.branchDwell
+            solver.collision = s["collision"]?.double ?? solver.collision
+            solver.collisionMargin = s["collision_margin"]?.double ?? solver.collisionMargin
+            solver.collisionBand = s["collision_band"]?.double ?? solver.collisionBand
         }
         var offline = Offline()
         if let o = json["offline"] {
@@ -198,6 +211,7 @@ public struct RetargetMapping: Sendable {
             offline.collision = o["collision"]?.double ?? offline.collision
             offline.collisionMargin = o["collision_margin"]?.double ?? offline.collisionMargin
             offline.collisionBand = o["collision_band"]?.double ?? offline.collisionBand
+            offline.legCollisionMargin = o["leg_collision_margin"]?.double ?? offline.legCollisionMargin
             offline.rootAcceleration = o["root_acceleration"]?.double ?? offline.rootAcceleration
             offline.handAcceleration = o["hand_acceleration"]?.double ?? offline.handAcceleration
             offline.accelerationLimit = o["acceleration_limit"]?.double ?? offline.accelerationLimit

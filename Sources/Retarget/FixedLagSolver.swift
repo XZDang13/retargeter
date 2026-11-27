@@ -376,7 +376,8 @@ public final class LaggedRetargeter {
 
     public init(device: ComputeDevice, robot: RobotModel, mapping: RetargetMapping, surface: BodySurface,
                 skeleton: HumanSkeleton, geometry: RobotGeometry, lag: Double, sweeps: Int, tickRate: Double? = nil) throws {
-        base = try HumanRetargeter(device: device, robot: robot, mapping: mapping, surface: surface, skeleton: skeleton)
+        base = try HumanRetargeter(device: device, robot: robot, mapping: mapping, surface: surface, skeleton: skeleton,
+                                   geometry: geometry)
         offline = try OfflineSolver(device: device, setup: base.setup, geometry: geometry)
         self.lag = lag
         self.sweeps = sweeps

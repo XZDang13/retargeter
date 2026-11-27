@@ -43,8 +43,9 @@ public final class HumanRetargeter {
     public let contactLinks: [(group: Int, link: Int)]
     public let footGroups: [Int]
 
+    /// `geometry` enables the realtime solver's leg self-collision term (mapping `solver.collision`).
     public init(device: ComputeDevice, robot: RobotModel, mapping: RetargetMapping, surface: BodySurface,
-                skeleton: HumanSkeleton) throws {
+                skeleton: HumanSkeleton, geometry: RobotGeometry? = nil) throws {
         guard let reference = surface.referencePose else {
             throw ComputeError(message: "body surface has no reference pose (re-run tools/bake_soma_surface.py)")
         }
@@ -53,7 +54,7 @@ public final class HumanRetargeter {
         self.surface = surface
         groups = try ContactGroups.of(surface)
         var setup = try RetargetSetup(mapping: mapping, robot: robot, skeleton: skeleton, humanReference: reference)
-        solver = try RetargetSolver(device: device, setup: setup)
+        solver = try RetargetSolver(device: device, setup: setup, geometry: geometry)
         if let pose = mapping.referencePose {
             for name in pose.keys where !robot.dofNames.contains(name) {
                 throw ComputeError(message: "reference_pose: unknown joint \(name)")

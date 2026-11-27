@@ -232,7 +232,7 @@ struct RealtimeCommand {
                                  geometry: geometry, lag: $0, sweeps: lagSweeps, tickRate: lagRate > 0 ? lagRate : nil)
         } : nil
         let retargeter = try offlineRetargeter?.base ?? laggedRetargeter?.base
-            ?? HumanRetargeter(device: device, robot: model, mapping: mapping, surface: surface, skeleton: skeleton)
+            ?? HumanRetargeter(device: device, robot: model, mapping: mapping, surface: surface, skeleton: skeleton, geometry: geometry)
         let setup = retargeter.setup
 
         // A batch flows through three stages: load + prepare + human checks (CPU), solve (device), robot checks +

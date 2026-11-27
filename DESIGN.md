@@ -439,6 +439,7 @@ truth):
 | contact   | foot skate excess over the human's (p95)                    | 0.08 / 0.15 m/s     |
 | contact   | foot float p95; ground penetration                          | 3 / 5 cm; 2 / 2.5 cm |
 | collision | self-collision penetration (capsules)                       | 2 / 3 cm            |
+| collision | the same between the two legs                               | 0.5 / 1.5 cm        |
 | dynamics  | unexplained wrench, held 0.1 s (supported; in flight)       | 0.25 / 0.40; 0.40 / 0.90 |
 | dynamics  | ZMP outside the support, held 0.3 s                         | 6 / 12 cm           |
 | dynamics  | weight on the hands (fingertip patch), held 0.1 s           | 0.5 / 0.8 mg        |
@@ -1100,6 +1101,25 @@ retargeter/
     Rejects from 0.15 now (user's call, was 0.10): +92 floor clips (return 0.94, tracked 0.97, one poor), and
     two of the 94 stay rejected (`superman` 0.21, `allfoursrepeat` 0.16). A floor-aware metric (minus the lift the floor forces)
     was the alternative; it would not have rescued the all-fours clips.
+- Legs in side steps (2026-11-27; user: in side steps the feet collide or come too close). 10 side-step clips (9
+  generated side shuffles, captured `jog_sideway_right_loop_001__A026`): the person's feet come within 0-4 cm (ankle
+  centres, sideways) or cross, and uniform horizontal scaling (x0.79) shrinks that spacing while the G1's feet and
+  shins are not thinner, so the scaled stance puts its legs into each other.
+  - Realtime had no self-collision term: leg overlaps on 8 of 10 clips (ankle-ankle up to 2.4 cm, ankle-knee 3 cm,
+    knee-knee 3 cm). It now has leg rows (`Kernels/retarget_ik_group.slang` collisionRows, mapping `solver.collision`
+    100, clearance 1 cm, band 3 cm): one row per left-right leg link pair (thigh, shin, ankle and foot links),
+    the offline barrier and required distance, after the dynamics rows in their own triples of the sparse normal
+    equations. Overlaps 6 -> 1 of 19 clips (side steps and 10 captured ones), frames with the legs under 1 cm apart
+    76 -> 2. The planted foot is pushed too (realtime has no stance lock): skate mean 0.037 -> 0.048, at most 0.104
+    (`p_sideshuffle_01`); a 1.5 cm band kept skate at 0.041 but left 3 clips overlapping. Teleop causal p95 3 ms.
+  - Offline allowed touching (margin 0) and let the knees overlap 2.9 cm on a crossover (`g_sideshuffle_02`). The legs
+    now keep 1 cm more apart (`offline.leg_collision_margin`); with the collision-aware realtime warm start the
+    crossover no longer overlaps. Smallest leg gaps 0.2-0.5 -> 0.4-1.2 cm; tracking, skate and verdicts of 10
+    ordinary captured clips unchanged.
+  - Left: a full crossover (`g_sideshuffle_02`: the right foot 13 cm left of centre, knees 31 cm apart front to
+    back for the person, 13 cm for the robot) still overlaps 2.9 cm in realtime; neither weight nor margin moves it.
+    The validator now judges the legs on their own (`self_collision_legs_max`, reject over 1.5 cm) instead of the
+    3 cm general bound, so such a clip is rejected.
 
 ## 15. Open questions
 

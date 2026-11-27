@@ -60,6 +60,8 @@
     "collision": 100,
     "collision_margin": 0.0,
     "collision_band": 0.03,
+    // The legs keep 1 cm more apart (side steps: touching feet and knees, 2026-11-27).
+    "leg_collision_margin": 0.01,
     "root_acceleration": 60,
     "hand_acceleration": 300,
     "acceleration_limit": 5.0,
@@ -107,6 +109,11 @@
     "dynamics": 0.0,
     "dynamics_stride": 0.025,
     "friction": 0.7,
-    "contact_iterations": 30
+    "contact_iterations": 30,
+    // Leg self-collision in the realtime solve (2026-11-27): without it side steps and crossovers put the feet and
+    // knees into each other (the person's feet come within 0-4 cm). 1 cm clearance, as offline.
+    "collision": 100,
+    "collision_margin": 0.01,
+    "collision_band": 0.03
   }
 }

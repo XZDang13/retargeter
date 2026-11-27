@@ -44,8 +44,12 @@ public final class RetargetSolver {
     let scratch: [String: ScratchBuffer]
     /// Per foot: link and the bottoms of its four collision spheres (link frame), heel corners first.
     public let soles: [(link: Int, points: [Vec3])]
+    /// Left-right leg link pairs kept apart (GPU solver, with `geometry` and a solver `collision` weight).
+    public let collisionPairs: [(Int, Int)]
+    /// Rows of the collision pairs in the cooperative kernel (RT_COLLISION_ROWS).
+    static let maxCollisionRows = 18
 
-    public init(device: ComputeDevice, setup: RetargetSetup) throws {
+    public init(device: ComputeDevice, setup: RetargetSetup, geometry: RobotGeometry? = nil) throws {
         self.device = device
         self.setup = setup
         // GPU: one cooperating 32-thread group per stream; CPU: one thread per stream (no group barriers).
@@ -95,6 +99,23 @@ public final class RetargetSolver {
             if points.count == 4 { soles.append((foot, points)) }
         }
         self.soles = soles
+        // Leg pairs: the validator's pairs between the two legs whose enclosing capsules (plus the clearance) are
+        // apart at rest, thigh and below (the hip pitch / roll links sit at the pelvis).
+        let s = setup.mapping.solver
+        var pairs: [(Int, Int)] = []
+        if cooperative, s.collision > 0, let geometry {
+            let rest = robot.forwardKinematics(root: robot.defaultRootPose, q: Array(repeating: 0, count: robot.dofCount))
+            pairs = geometry.collisionPairs.filter { a, b in
+                guard RobotGeometry.isLegPair(robot, a, b), let ca = geometry.outerCapsules[a], let cb = geometry.outerCapsules[b] else { return false }
+                let names = [links[a].name, links[b].name]
+                guard !names.contains(where: { $0.contains("hip_pitch") || $0.contains("hip_roll") }) else { return false }
+                return RobotGeometry.penetration(ca, rest[a], cb, rest[b]) < -s.collisionMargin
+            }
+            guard pairs.count <= Self.maxCollisionRows else {
+                throw ComputeError(message: "\(pairs.count) leg collision pairs exceed retarget_ik_group's \(Self.maxCollisionRows)")
+            }
+        }
+        collisionPairs = pairs
         if cooperative {   // dynamics inputs exist only in the cooperative kernel
             model["linkCom"] = try device.makeBuffer(links.map { l -> SIMD4<Float> in
                 let c = l.inertial?.centerOfMass ?? .zero
@@ -120,6 +141,12 @@ public final class RetargetSolver {
             model["soleLink"] = try device.makeBuffer(soles.count == 2 ? soles.map { Int32($0.link) } : [0, 0])
             model["solePoint"] = try device.makeBuffer(soles.count == 2 ? soles.flatMap { $0.points.map { $0.device } }
                                                                        : [SIMD4<Float>](repeating: .zero, count: 8))
+            func f4(_ v: Vec3, _ w: Double) -> SIMD4<Float> { SIMD4(Float(v.x), Float(v.y), Float(v.z), Float(w)) }
+            let outer = geometry?.outerCapsules ?? [Capsule?](repeating: nil, count: links.count)
+            model["collisionPairs"] = try device.makeBuffer(pairs.isEmpty ? [SIMD2<Int32>(0, 0)] : pairs.map { SIMD2(Int32($0.0), Int32($0.1)) })
+            model["capsuleA"] = try device.makeBuffer(outer.map { c in c.map { f4($0.a, $0.radius) } ?? .zero })
+            model["capsuleB"] = try device.makeBuffer(outer.map { c in c.map { f4($0.b, $0.radius) } ?? .zero })
+            model["medianRadius"] = try device.makeBuffer((geometry?.capsules ?? outer).map { Float($0?.radius ?? 0) })
         }
         scratch = Dictionary(uniqueKeysWithValues: [
             "targetWeight", "streamFrameOffset", "streamFrameCount", "goalPos", "goalRot", "stateRootPos", "stateRootRot",
@@ -256,10 +283,12 @@ public final class RetargetSolver {
                 .value("branchHysteresis", Float(s.branchHysteresis)),
                 .value("branchKeep", UInt32(max(1, Int((s.branchKeep * rate).rounded())))),
                 .value("branchDwell", UInt32(max(1, Int((s.branchDwell * rate).rounded())))),
+                .value("numCollisionPairs", UInt32(collisionPairs.count)), .value("collisionWeight", Float(s.collision)),
+                .value("collisionMargin", Float(s.collisionMargin)), .value("collisionBand", Float(s.collisionBand)),
             ]
             if device.backend == .metal {
                 // The dense Jacobian, in device memory on Metal (retarget_ik_group.slang: GJ, JACOBIAN_SIZE).
-                let jacobianSize = (6 * 24 + 6) * (6 + 32)
+                let jacobianSize = (6 * 24 + 6 + Self.maxCollisionRows) * (6 + 32)
                 arguments.append(.buffer("jacobianScratch", try out("jacobianScratch", Float.self, streams * jacobianSize)))
             }
         }
@@ -293,6 +322,19 @@ public final class RetargetSolver {
                 if w[t].y != 0 && a >= 3 { mask[a] |= 1 << UInt64(2 * t + 1) }   // rotation rows ignore the root position
             }
             if dynamics { mask[a] |= 3 << UInt64(2 * T) }
+        }
+        // Leg collision rows from row 6 T + 6, three pairs per triple: the root rotation and the joints above
+        // either link.
+        let parents = setup.robot.links.map(\.parent)
+        func dofsAbove(_ link: Int) -> Set<Int> {
+            var out = Set<Int>(), i: Int? = link
+            while let k = i { if dofOfLink[k] >= 0 { out.insert(dofOfLink[k]) }; i = parents[k] }
+            return out
+        }
+        for (p, pair) in collisionPairs.enumerated() {
+            let bit = UInt64(1) << UInt64(2 * T + 2 + p / 3)
+            for a in 3..<6 { mask[a] |= bit }
+            for d in dofsAbove(pair.0).union(dofsAbove(pair.1)) { mask[6 + d] |= bit }
         }
         var pairs: [UInt32] = []
         for a in 0..<nv { for b in a..<nv where mask[a] & mask[b] != 0 { pairs.append(UInt32(a | (b << 8))) } }

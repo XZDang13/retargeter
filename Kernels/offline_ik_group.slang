@@ -98,6 +98,8 @@ struct OfflineParams
     float collisionWeight;
     float collisionMargin;
     float collisionBand;     // smooth onset of the collision push over this distance before the margin
+    StructuredBuffer<int> linkLeg;   // [numLinks] 1 left leg, 2 right leg, 0 neither
+    float legCollisionMargin;        // extra clearance between the two legs
     float constraintScale;   // continuation: ramps the lock / ground / contact / collision weights up
     float rootAccelerationWeight;
     float referenceWeight;       // joints (rad) and root rotation
@@ -138,6 +140,13 @@ uniform OfflineParams ofl;
 float requiredDistance(int a, int b)
 {
     return max(ofl.capsuleA[a].w + ofl.medianRadius[b], ofl.medianRadius[a] + ofl.capsuleA[b].w);
+}
+
+/// Clearance kept between links a and b on top of requiredDistance: the legs keep apart by more.
+float pairMargin(int a, int b)
+{
+    int la = ofl.linkLeg[a], lb = ofl.linkLeg[b];
+    return ofl.collisionMargin + (la != 0 && lb != 0 && la != lb ? ofl.legCollisionMargin : 0.0);
 }
                                                   // nonzero in the column (bit t; zero-weight parts excluded)
 
@@ -748,7 +757,8 @@ bool collisionPairRow(uint p, uint frame, out int2 pair, out float3 ca, out floa
     // the sum of the enclosing radii): no row.
     float reach = 0.5 * (length(a1.xyz - a0.xyz) + length(b1.xyz - b0.xyz)) + a0.w + b0.w;
     float3 centreA = worldPoint(pair.x, 0.5 * (a0.xyz + a1.xyz)), centreB = worldPoint(pair.y, 0.5 * (b0.xyz + b1.xyz));
-    if (length(centreA - centreB) - reach - ofl.collisionMargin >= ofl.collisionBand)
+    float margin = pairMargin(pair.x, pair.y);
+    if (length(centreA - centreB) - reach - margin >= ofl.collisionBand)
         return false;
     float3 pa0 = worldPoint(pair.x, a0.xyz), pa1 = worldPoint(pair.x, a1.xyz);
     float3 pb0 = worldPoint(pair.y, b0.xyz), pb1 = worldPoint(pair.y, b1.xyz);
@@ -756,7 +766,7 @@ bool collisionPairRow(uint p, uint frame, out int2 pair, out float3 ca, out floa
     ca = lerp(pa0, pa1, st.x);
     cb = lerp(pb0, pb1, st.y);
     float d = length(ca - cb);
-    float gap = d - (requiredDistance(pair.x, pair.y) + ofl.collisionMargin);
+    float gap = d - (requiredDistance(pair.x, pair.y) + margin);
     // Separation direction: between the closest points, oriented from b's centre towards a's so it cannot
     // flip as the segments pass each other; at an actual crossing (d ~ 0) the centre-to-centre direction.
     float3 centres = 0.5 * (pa0 + pa1) - 0.5 * (pb0 + pb1);

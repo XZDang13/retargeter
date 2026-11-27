@@ -11,7 +11,8 @@ public final class OfflineRetargeter {
 
     public init(device: ComputeDevice, robot: RobotModel, mapping: RetargetMapping, surface: BodySurface,
                 skeleton: HumanSkeleton, geometry: RobotGeometry) throws {
-        base = try HumanRetargeter(device: device, robot: robot, mapping: mapping, surface: surface, skeleton: skeleton)
+        base = try HumanRetargeter(device: device, robot: robot, mapping: mapping, surface: surface, skeleton: skeleton,
+                                   geometry: geometry)
         solver = try OfflineSolver(device: device, setup: base.setup, geometry: geometry)
     }
 

@@ -423,11 +423,13 @@ public struct Validator: Sendable {
         }
 
         // Self-collision between non-adjacent capsules.
-        var worst = 0.0
+        var worst = 0.0, worstLegs = 0.0
         var colliding = [Bool](repeating: false, count: T)
+        let legPairs = Set(geometry.collisionPairs.indices.filter { RobotGeometry.isLegPair(robot, geometry.collisionPairs[$0].0, geometry.collisionPairs[$0].1) })
         for f in 0..<T {
-            for (a, b) in geometry.collisionPairs {
+            for (i, (a, b)) in geometry.collisionPairs.enumerated() {
                 let d = geometry.penetration(a, world[f][a], b, world[f][b])
+                if legPairs.contains(i) { worstLegs = max(worstLegs, d) }
                 if d > 0.005 {
                     let key = "self_collision:" + robot.links[a].name + "|" + robot.links[b].name
                     report.details[key] = max(report.details[key] ?? 0, d)
@@ -437,6 +439,9 @@ public struct Validator: Sendable {
             }
         }
         report.record("self_collision_max", worst)
+        // Between the two legs (feet, shins, thighs): unlike a hand brushing the body, legs running into each other
+        // trip a real robot.
+        report.record("self_collision_legs_max", worstLegs)
         report.record("self_collision_frames", Double(colliding.filter { $0 }.count), ranges: runs(colliding))
 
         // Boundaries: upright start, statically stable start / end (CoM over the planted soles).

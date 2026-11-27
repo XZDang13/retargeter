@@ -1,6 +1,6 @@
 // Retargeting IK, cooperative variant: one 32-thread group per stream (GPU). Same maths as the serial
-// variant in retarget_ik.slang (see retarget_ik_common.slang), plus a causal centroidal-dynamics term that
-// only this variant has:
+// variant in retarget_ik.slang (see retarget_ik_common.slang), plus two terms only this variant has: leg
+// self-collision (collisionRows) and a causal centroidal-dynamics term:
 //
 // With point-mass links, the gravito-inertial wrench of the current frame t about its CoM,
 //   F = sum m_i (a_i - g),  N = sum m_i (c_i - c) x (a_i - g),  a_i = (c_i,t - 2 c_i,t-K + c_i,t-2K) rate^2,
@@ -13,7 +13,8 @@ import retarget_ik_common;
 
 static const uint RT_CONTACT_POINTS = 16;
 static const uint HISTORY = 16;          // ring of past link CoMs per stream (>= 2K)
-static const uint RT_ROWS = MAX_ROWS + 6;
+static const uint RT_COLLISION_ROWS = 18;   // one per left-right leg link pair, after the dynamics rows
+static const uint RT_ROWS = MAX_ROWS + 6 + RT_COLLISION_ROWS;
 static const float3 RT_GRAVITY = float3(0.0, 0.0, -9.81);
 static const float RT_MOMENT_SCALE = 0.1;
 
@@ -50,6 +51,16 @@ struct RealtimeParams
     float friction;
     float totalMass;
     uint contactIterations;
+    // Leg self-collision (see collisionRows): link pairs, enclosing capsules (link frame, w = radius) and the
+    // median capsule radius (the validator's), the barrier weight, clearance and onset band.
+    StructuredBuffer<int2> collisionPairs;     // [numCollisionPairs]
+    StructuredBuffer<float4> capsuleA;         // [numLinks]
+    StructuredBuffer<float4> capsuleB;         // [numLinks]
+    StructuredBuffer<float> medianRadius;      // [numLinks]
+    uint numCollisionPairs;
+    float collisionWeight;
+    float collisionMargin;
+    float collisionBand;
 };
 #ifdef __METAL__
 ParameterBlock<RealtimeParams> rt;
@@ -452,6 +463,97 @@ void dynamicsRows(uint stream, uint frame, int history, uint lane, uint nv, uint
         gR[row0 + r] = gDyn[r];
 }
 
+/// Closest points of two segments (Ericson; as in offline_ik_group.slang): returns (s, t).
+float2 rtSegmentParameters(float3 p1, float3 q1, float3 p2, float3 q2)
+{
+    float3 d1 = q1 - p1, d2 = q2 - p2, r = p1 - p2;
+    float a = dot(d1, d1), e = dot(d2, d2), f = dot(d2, r);
+    if (a <= 1e-12 && e <= 1e-12)
+        return float2(0, 0);
+    if (a <= 1e-12)
+        return float2(0, clamp(f / e, 0.0, 1.0));
+    float c = dot(d1, r);
+    if (e <= 1e-12)
+        return float2(clamp(-c / a, 0.0, 1.0), 0);
+    float b = dot(d1, d2), denom = a * e - b * b;
+    float s = denom > 1e-12 ? clamp((b * f - c * e) / denom, 0.0, 1.0) : 0.0;
+    float t = (b * s + f) / e;
+    if (t < 0.0)
+    {
+        t = 0.0;
+        s = clamp(-c / a, 0.0, 1.0);
+    }
+    else if (t > 1.0)
+    {
+        t = 1.0;
+        s = clamp((b - c) / a, 0.0, 1.0);
+    }
+    return float2(s, t);
+}
+
+/// Leg self-collision rows (from `row0`, one per pair, padded to whole triples with zero rows): a smooth barrier
+/// on the gap between the two links' capsule axes, minus the required distance (enclosing radius of one plus the
+/// median radius of the other, the larger way round, as the offline solver keeps it) and the clearance. Zero above
+/// `collisionBand`, a quadratic ramp below it, linear inside. The separation direction is between the closest
+/// points, oriented from b's capsule centre towards a's so it does not flip as the legs pass each other.
+void collisionRows(uint lane, uint nv, uint row0)
+{
+    uint rows = 3 * ((rt.numCollisionPairs + 2) / 3);
+    for (uint p = lane; p < rows; p += GROUP)
+    {
+        uint row = row0 + p;
+        for (uint c = 0; c < nv; c++)
+            GJ(row * MAX_VARS + c) = 0.0;
+        gR[row] = 0.0;
+        if (p >= rt.numCollisionPairs)
+            continue;
+        int2 pair = rt.collisionPairs[p];
+        float4 a0 = rt.capsuleA[pair.x], a1 = rt.capsuleB[pair.x], b0 = rt.capsuleA[pair.y], b1 = rt.capsuleB[pair.y];
+        float3 pa0 = gPos[pair.x] + qrotate(gRot[pair.x], a0.xyz), pa1 = gPos[pair.x] + qrotate(gRot[pair.x], a1.xyz);
+        float3 pb0 = gPos[pair.y] + qrotate(gRot[pair.y], b0.xyz), pb1 = gPos[pair.y] + qrotate(gRot[pair.y], b1.xyz);
+        float2 st = rtSegmentParameters(pa0, pa1, pb0, pb1);
+        float3 ca = lerp(pa0, pa1, st.x), cb = lerp(pb0, pb1, st.y);
+        float d = length(ca - cb);
+        float required = max(a0.w + rt.medianRadius[pair.y], rt.medianRadius[pair.x] + b0.w) + rt.collisionMargin;
+        float gap = d - required;
+        if (gap >= rt.collisionBand)
+            continue;
+        float3 centres = 0.5 * (pa0 + pa1) - 0.5 * (pb0 + pb1);
+        float3 n;
+        if (d > 1e-4)
+        {
+            n = (ca - cb) / d;
+            if (dot(n, centres) < 0.0)
+                n = -n;
+        }
+        else if (length(centres) > 1e-6)
+            n = normalize(centres);
+        else
+            continue;
+        float w = rt.collisionWeight, band = rt.collisionBand;
+        float2 barrier = gap >= 0.0 ? float2(w * (band - gap) * (band - gap) / (2.0 * band), -w * (band - gap) / band)
+                                    : float2(w * (0.5 * band - gap), -w);
+        gR[row] = barrier.x;
+        // d gap = n . (dP_a - dP_b): the root's translation moves both alike; its rotation e moves them by
+        // e x (ca - cb), so n . (e x (ca - cb)) = e . ((ca - cb) x n).
+        float3 rotation = cross(ca - cb, n);
+        for (uint c = 0; c < 3; c++)
+            GJ(row * MAX_VARS + 3 + c) = barrier.y * rotation[c];
+        for (uint l = 0; l < ik.numLinks; l++)
+        {
+            int dof = gLinkDof[l];
+            if (dof < 0)
+                continue;
+            float v = 0.0;
+            if (rtAncestor(l, uint(pair.x)))
+                v += dot(n, cross(gAxis[l], ca - gOrigin[l]));
+            if (rtAncestor(l, uint(pair.y)))
+                v -= dot(n, cross(gAxis[l], cb - gOrigin[l]));
+            GJ(row * MAX_VARS + 6 + uint(dof)) = barrier.y * v;
+        }
+    }
+}
+
 /// Gauss-Newton iterations on the current frame from the current pose (gQ, gRootPos / gRootRot); the last pass
 /// only evaluates the rows (gR holds the final residuals, gPos / gRot the final pose).
 void gaussNewton(uint s, uint frame, uint frameIterations, float frameSmoothness, int dynamicsHistory, uint lane, uint nv,
@@ -469,6 +571,11 @@ void gaussNewton(uint s, uint frame, uint frameIterations, float frameSmoothness
         if (rt.dynamicsWeight > 0.0)
         {
             dynamicsRows(s, frame, dynamicsHistory, lane, nv, rowDynamics);
+            groupSync();
+        }
+        if (rt.numCollisionPairs > 0)
+        {
+            collisionRows(lane, nv, rowDynamics + 6);
             groupSync();
         }
 
