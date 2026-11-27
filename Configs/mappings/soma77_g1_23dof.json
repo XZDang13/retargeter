@@ -110,10 +110,12 @@
     "dynamics_stride": 0.025,
     "friction": 0.7,
     "contact_iterations": 30,
-    // Leg self-collision in the realtime solve (2026-11-27): without it side steps and crossovers put the feet and
-    // knees into each other (the person's feet come within 0-4 cm). 1 cm clearance, as offline.
+    // Self-collision in the realtime solve (2026-11-27): without it side steps and crossovers put the feet and knees
+    // into each other (the person's feet come within 0-4 cm) and swinging hands went up to 7 cm into the torso and
+    // hips. Clearances as offline: surfaces may touch, the legs keep 1 cm apart.
     "collision": 100,
-    "collision_margin": 0.01,
+    "collision_margin": 0.0,
+    "leg_collision_margin": 0.01,
     "collision_band": 0.03
   }
 }

@@ -1,5 +1,5 @@
 // Retargeting IK, cooperative variant: one 32-thread group per stream (GPU). Same maths as the serial
-// variant in retarget_ik.slang (see retarget_ik_common.slang), plus two terms only this variant has: leg
+// variant in retarget_ik.slang (see retarget_ik_common.slang), plus two terms only this variant has:
 // self-collision (collisionRows) and a causal centroidal-dynamics term:
 //
 // With point-mass links, the gravito-inertial wrench of the current frame t about its CoM,
@@ -13,7 +13,7 @@ import retarget_ik_common;
 
 static const uint RT_CONTACT_POINTS = 16;
 static const uint HISTORY = 16;          // ring of past link CoMs per stream (>= 2K)
-static const uint RT_COLLISION_ROWS = 18;   // one per left-right leg link pair, after the dynamics rows
+static const uint RT_COLLISION_ROWS = 30;   // one per pair of body parts (see collisionRows), after the dynamics rows
 static const uint RT_ROWS = MAX_ROWS + 6 + RT_COLLISION_ROWS;
 static const float3 RT_GRAVITY = float3(0.0, 0.0, -9.81);
 static const float RT_MOMENT_SCALE = 0.1;
@@ -51,15 +51,19 @@ struct RealtimeParams
     float friction;
     float totalMass;
     uint contactIterations;
-    // Leg self-collision (see collisionRows): link pairs, enclosing capsules (link frame, w = radius) and the
-    // median capsule radius (the validator's), the barrier weight, clearance and onset band.
-    StructuredBuffer<int2> collisionPairs;     // [numCollisionPairs]
+    // Self-collision (see collisionRows): link pairs by row, enclosing capsules (link frame, w = radius) and the
+    // median capsule radius (the validator's), per row its clearance; the barrier weight and onset band.
+    StructuredBuffer<int2> collisionPairs;     // all rows' link pairs
+    StructuredBuffer<int2> collisionRowRange;  // [numCollisionRows] (first, count) into collisionPairs
+    StructuredBuffer<float> collisionRowMargin; // [numCollisionRows]
+    StructuredBuffer<int> collisionRowArmOnly;  // [numCollisionRows] 1: only the shoulders and elbows (and the root) respond
+    StructuredBuffer<int> collisionArmDof;      // [numDofs] 1: shoulder or elbow joint
     StructuredBuffer<float4> capsuleA;         // [numLinks]
     StructuredBuffer<float4> capsuleB;         // [numLinks]
     StructuredBuffer<float> medianRadius;      // [numLinks]
-    uint numCollisionPairs;
+    StructuredBuffer<int4> linkSegment;        // [numLinks] the person's segment (first, last position target; z: 1 arm)
+    uint numCollisionRows;
     float collisionWeight;
-    float collisionMargin;
     float collisionBand;
 };
 #ifdef __METAL__
@@ -491,66 +495,108 @@ float2 rtSegmentParameters(float3 p1, float3 q1, float3 p2, float3 q2)
     return float2(s, t);
 }
 
-/// Leg self-collision rows (from `row0`, one per pair, padded to whole triples with zero rows): a smooth barrier
-/// on the gap between the two links' capsule axes, minus the required distance (enclosing radius of one plus the
-/// median radius of the other, the larger way round, as the offline solver keeps it) and the clearance. Zero above
-/// `collisionBand`, a quadratic ramp below it, linear inside. The separation direction is between the closest
-/// points, oriented from b's capsule centre towards a's so it does not flip as the legs pass each other.
-void collisionRows(uint lane, uint nv, uint row0)
+/// Self-collision rows (from `row0`, one per row of collisionRowRange, padded to whole triples with zero rows).
+/// A row joins two body parts (a leg and the other leg; an arm part and the trunk, the legs or the other arm) and
+/// combines their link pairs (see the end). Per pair, a smooth barrier on the gap between the two capsule axes, minus the
+/// required distance (enclosing radius of one plus the median radius of the other, the larger way round, as the
+/// offline solver keeps it) and the row's clearance. Zero above `collisionBand`, a quadratic ramp below it, linear
+/// inside. Direction as offline: between the closest points, oriented from b's capsule centre towards a's so it does
+/// not flip as the links pass each other; with an arm, along the person's segments (arm against arm), blended 2:1
+/// with the robot's own (arm against the body), so the robot keeps a hand on the side of the body the person does.
+void collisionRows(uint frame, uint lane, uint nv, uint row0)
 {
-    uint rows = 3 * ((rt.numCollisionPairs + 2) / 3);
-    for (uint p = lane; p < rows; p += GROUP)
+    uint rows = 3 * ((rt.numCollisionRows + 2) / 3);
+    for (uint r = lane; r < rows; r += GROUP)
     {
-        uint row = row0 + p;
+        uint row = row0 + r;
         for (uint c = 0; c < nv; c++)
             GJ(row * MAX_VARS + c) = 0.0;
         gR[row] = 0.0;
-        if (p >= rt.numCollisionPairs)
+        if (r >= rt.numCollisionRows)
             continue;
-        int2 pair = rt.collisionPairs[p];
-        float4 a0 = rt.capsuleA[pair.x], a1 = rt.capsuleB[pair.x], b0 = rt.capsuleA[pair.y], b1 = rt.capsuleB[pair.y];
-        float3 pa0 = gPos[pair.x] + qrotate(gRot[pair.x], a0.xyz), pa1 = gPos[pair.x] + qrotate(gRot[pair.x], a1.xyz);
-        float3 pb0 = gPos[pair.y] + qrotate(gRot[pair.y], b0.xyz), pb1 = gPos[pair.y] + qrotate(gRot[pair.y], b1.xyz);
-        float2 st = rtSegmentParameters(pa0, pa1, pb0, pb1);
-        float3 ca = lerp(pa0, pa1, st.x), cb = lerp(pb0, pb1, st.y);
-        float d = length(ca - cb);
-        float required = max(a0.w + rt.medianRadius[pair.y], rt.medianRadius[pair.x] + b0.w) + rt.collisionMargin;
-        float gap = d - required;
-        if (gap >= rt.collisionBand)
-            continue;
-        float3 centres = 0.5 * (pa0 + pa1) - 0.5 * (pb0 + pb1);
-        float3 n;
-        if (d > 1e-4)
-        {
-            n = (ca - cb) / d;
-            if (dot(n, centres) < 0.0)
-                n = -n;
-        }
-        else if (length(centres) > 1e-6)
-            n = normalize(centres);
-        else
-            continue;
+        int2 range = rt.collisionRowRange[r];
+        float margin = rt.collisionRowMargin[r];
+        bool armOnly = rt.collisionRowArmOnly[r] != 0;
         float w = rt.collisionWeight, band = rt.collisionBand;
-        float2 barrier = gap >= 0.0 ? float2(w * (band - gap) * (band - gap) / (2.0 * band), -w * (band - gap) / band)
-                                    : float2(w * (0.5 * band - gap), -w);
-        gR[row] = barrier.x;
-        // d gap = n . (dP_a - dP_b): the root's translation moves both alike; its rotation e moves them by
-        // e x (ca - cb), so n . (e x (ca - cb)) = e . ((ca - cb) x n).
-        float3 rotation = cross(ca - cb, n);
-        for (uint c = 0; c < 3; c++)
-            GJ(row * MAX_VARS + 3 + c) = barrier.y * rotation[c];
-        for (uint l = 0; l < ik.numLinks; l++)
+        float sum = 0.0;   // sum of the pairs' squared barriers; the row's Jacobian holds sum r_i J_i so far
+        for (int k = range.x; k < range.x + range.y; k++)
         {
-            int dof = gLinkDof[l];
-            if (dof < 0)
+            int2 pair = rt.collisionPairs[k];
+            float4 a0 = rt.capsuleA[pair.x], a1 = rt.capsuleB[pair.x], b0 = rt.capsuleA[pair.y], b1 = rt.capsuleB[pair.y];
+            // Bounding spheres apart by more than the band (the required distance is at most the sum of the
+            // enclosing radii): nothing to do. Most pairs, most frames.
+            float reach = 0.5 * (length(a1.xyz - a0.xyz) + length(b1.xyz - b0.xyz)) + a0.w + b0.w + margin;
+            float3 midA = gPos[pair.x] + qrotate(gRot[pair.x], 0.5 * (a0.xyz + a1.xyz));
+            float3 midB = gPos[pair.y] + qrotate(gRot[pair.y], 0.5 * (b0.xyz + b1.xyz));
+            if (length(midA - midB) - reach >= band)
                 continue;
-            float v = 0.0;
-            if (rtAncestor(l, uint(pair.x)))
-                v += dot(n, cross(gAxis[l], ca - gOrigin[l]));
-            if (rtAncestor(l, uint(pair.y)))
-                v -= dot(n, cross(gAxis[l], cb - gOrigin[l]));
-            GJ(row * MAX_VARS + 6 + uint(dof)) = barrier.y * v;
+            float3 pa0 = gPos[pair.x] + qrotate(gRot[pair.x], a0.xyz), pa1 = gPos[pair.x] + qrotate(gRot[pair.x], a1.xyz);
+            float3 pb0 = gPos[pair.y] + qrotate(gRot[pair.y], b0.xyz), pb1 = gPos[pair.y] + qrotate(gRot[pair.y], b1.xyz);
+            float2 st = rtSegmentParameters(pa0, pa1, pb0, pb1);
+            float3 ca = lerp(pa0, pa1, st.x), cb = lerp(pb0, pb1, st.y);
+            float d = length(ca - cb);
+            float gap = d - (max(a0.w + rt.medianRadius[pair.y], rt.medianRadius[pair.x] + b0.w) + margin);
+            if (gap >= band)
+                continue;
+            float3 centres = 0.5 * (pa0 + pa1) - 0.5 * (pb0 + pb1);
+            float3 n;
+            if (d > 1e-4)
+            {
+                n = (ca - cb) / d;
+                if (dot(n, centres) < 0.0)
+                    n = -n;
+            }
+            else if (length(centres) > 1e-6)
+                n = normalize(centres);
+            else
+                continue;
+            int4 sa = rt.linkSegment[pair.x], sb = rt.linkSegment[pair.y];
+            if (sa.x >= 0 && sb.x >= 0 && (sa.z == 1 || sb.z == 1))
+            {
+                uint base = frame * ik.numTargets;
+                float3 a0g = ik.goalPos[base + uint(sa.x)].xyz, a1g = ik.goalPos[base + uint(sa.y)].xyz;
+                float3 b0g = ik.goalPos[base + uint(sb.x)].xyz, b1g = ik.goalPos[base + uint(sb.y)].xyz;
+                float2 hs = rtSegmentParameters(a0g, a1g, b0g, b1g);
+                float3 h = lerp(a0g, a1g, hs.x) - lerp(b0g, b1g, hs.y);
+                if (length(h) > 0.01)
+                {
+                    h = normalize(h);
+                    if (sa.z == 1 && sb.z == 1)
+                        n = h;
+                    else if (dot(h, n) > -0.5)
+                        n = normalize(2.0 * h + n);
+                }
+            }
+            float2 barrier = gap >= 0.0 ? float2(w * (band - gap) * (band - gap) / (2.0 * band), -w * (band - gap) / band)
+                                        : float2(w * (0.5 * band - gap), -w);
+            sum += barrier.x * barrier.x;
+            // d gap = n . (dP_a - dP_b): the root's translation moves both alike; its rotation e moves them by
+            // e x (ca - cb), so n . (e x (ca - cb)) = e . ((ca - cb) x n).
+            float s = barrier.x * barrier.y;
+            float3 rotation = cross(ca - cb, n);
+            for (uint c = 0; c < 3; c++)
+                GJ(row * MAX_VARS + 3 + c) += s * rotation[c];
+            // The joints above each link (their chains meet only at the root, or share the joints above a common
+            // ancestor, where both terms add up as the two walks pass them).
+            // An arm against the trunk or the legs: the shoulder and elbow move it out of the way. The waist and legs
+            // do not respond (coupling the arms to them made the sparse normal equations nearly dense, +60 % per
+            // frame), nor the wrists: the light wrist joints were the cheapest way to move the hand and flicked it
+            // 0.5 rad in 0.1 s on contact (point_laugh_head_arm_090_R_001__A457).
+            for (int l = pair.x; l >= 0; l = gLinkParent[l])
+                if (gLinkDof[l] >= 0 && (!armOnly || rt.collisionArmDof[gLinkDof[l]] != 0))
+                    GJ(row * MAX_VARS + 6 + uint(gLinkDof[l])) += s * dot(n, cross(gAxis[l], ca - gOrigin[l]));
+            for (int l = pair.y; l >= 0; l = gLinkParent[l])
+                if (gLinkDof[l] >= 0 && (!armOnly || rt.collisionArmDof[gLinkDof[l]] != 0))
+                    GJ(row * MAX_VARS + 6 + uint(gLinkDof[l])) -= s * dot(n, cross(gAxis[l], cb - gOrigin[l]));
         }
+        // One residual for the row, r = sqrt(sum r_i^2): the same cost and gradient as a row per pair (J = sum r_i J_i
+        // / r), without switching between pairs as the deepest one changes.
+        if (sum <= 0.0)
+            continue;
+        float rr = sqrt(sum);
+        gR[row] = rr;
+        for (uint c = 3; c < nv; c++)
+            GJ(row * MAX_VARS + c) /= rr;
     }
 }
 
@@ -573,9 +619,9 @@ void gaussNewton(uint s, uint frame, uint frameIterations, float frameSmoothness
             dynamicsRows(s, frame, dynamicsHistory, lane, nv, rowDynamics);
             groupSync();
         }
-        if (rt.numCollisionPairs > 0)
+        if (rt.numCollisionRows > 0)
         {
-            collisionRows(lane, nv, rowDynamics + 6);
+            collisionRows(frame, lane, nv, rowDynamics + 6);
             groupSync();
         }
 

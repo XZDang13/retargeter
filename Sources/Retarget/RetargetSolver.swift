@@ -44,10 +44,18 @@ public final class RetargetSolver {
     let scratch: [String: ScratchBuffer]
     /// Per foot: link and the bottoms of its four collision spheres (link frame), heel corners first.
     public let soles: [(link: Int, points: [Vec3])]
-    /// Left-right leg link pairs kept apart (GPU solver, with `geometry` and a solver `collision` weight).
-    public let collisionPairs: [(Int, Int)]
+    /// Self-collision rows (GPU solver, with `geometry` and a solver `collision` weight): per row the link pairs
+    /// between two body parts (sharing one residual) and the clearance kept.
+    public let collisionRows: [(pairs: [(Int, Int)], margin: Double, armOnly: Bool)]
+    /// The leading rows that join the two legs (the rest have an arm).
+    public let legCollisionRows: Int
+    /// The joints that move an arm out of the trunk or the legs: shoulders and elbows (not the wrists).
+    static func isCollisionArmDof(_ robot: RobotModel, _ d: Int) -> Bool {
+        let name = robot.links.first { $0.dofIndex == d }?.name ?? ""
+        return name.contains("shoulder") || name.contains("elbow")
+    }
     /// Rows of the collision pairs in the cooperative kernel (RT_COLLISION_ROWS).
-    static let maxCollisionRows = 18
+    static let maxCollisionRows = 30
 
     public init(device: ComputeDevice, setup: RetargetSetup, geometry: RobotGeometry? = nil) throws {
         self.device = device
@@ -99,23 +107,54 @@ public final class RetargetSolver {
             if points.count == 4 { soles.append((foot, points)) }
         }
         self.soles = soles
-        // Leg pairs: the validator's pairs between the two legs whose enclosing capsules (plus the clearance) are
-        // apart at rest, thigh and below (the hip pitch / roll links sit at the pelvis).
+        // Self-collision rows: the validator's link pairs whose enclosing capsules (plus the clearance) are apart at
+        // rest, grouped by the two body parts they join, one row per part pair. Parts: per side upper arm, forearm,
+        // hand, hip (pitch / roll links), thigh, shin, foot; the trunk (pelvis, waist, torso). Rows: leg against the
+        // other leg (thigh and below), an arm part against the trunk, against the legs (either side, hips included)
+        // and against the other arm. One row per pair would need ~150 rows; a part pair's links share one row whose
+        // residual is the root of their summed squared barriers (the deepest pair alone made the arms jitter as
+        // the deepest one changed).
         let s = setup.mapping.solver
-        var pairs: [(Int, Int)] = []
+        var rows: [(pairs: [(Int, Int)], margin: Double, armOnly: Bool)] = []
         if cooperative, s.collision > 0, let geometry {
-            let rest = robot.forwardKinematics(root: robot.defaultRootPose, q: Array(repeating: 0, count: robot.dofCount))
-            pairs = geometry.collisionPairs.filter { a, b in
-                guard RobotGeometry.isLegPair(robot, a, b), let ca = geometry.outerCapsules[a], let cb = geometry.outerCapsules[b] else { return false }
-                let names = [links[a].name, links[b].name]
-                guard !names.contains(where: { $0.contains("hip_pitch") || $0.contains("hip_roll") }) else { return false }
-                return RobotGeometry.penetration(ca, rest[a], cb, rest[b]) < -s.collisionMargin
+            func part(_ l: Int) -> (side: Int32, kind: String)? {
+                let name = links[l].name
+                let side: Int32 = name.hasPrefix("left_") ? 1 : name.hasPrefix("right_") ? 2 : 0
+                for (key, kind) in [("shoulder", "upper"), ("elbow", "fore"), ("wrist", "hand"), ("hand", "hand"),
+                                    ("hip_yaw", "thigh"), ("hip", "hip"), ("knee", "shin"), ("ankle", "foot"), ("toe", "foot")]
+                    where name.contains(key) { return side == 0 ? nil : (side, kind) }
+                return ["pelvis", "waist", "torso"].contains(where: name.contains) ? (0, "trunk") : nil
             }
-            guard pairs.count <= Self.maxCollisionRows else {
-                throw ComputeError(message: "\(pairs.count) leg collision pairs exceed retarget_ik_group's \(Self.maxCollisionRows)")
+            let arm: Set<String> = ["upper", "fore", "hand"], leg: Set<String> = ["thigh", "shin", "foot"]
+            let rest = robot.forwardKinematics(root: robot.defaultRootPose, q: Array(repeating: 0, count: robot.dofCount))
+            var groups: [String: (pairs: [(Int, Int)], margin: Double, armOnly: Bool)] = [:], order: [String] = []
+            for (a, b) in geometry.collisionPairs {
+                guard let pa = part(a), let pb = part(b), let ca = geometry.outerCapsules[a], let cb = geometry.outerCapsules[b] else { continue }
+                var key: String?, margin = s.collisionMargin, armOnly = false
+                let name = { (p: (side: Int32, kind: String)) in "\(p.side)\(p.kind)" }
+                if leg.contains(pa.kind) && leg.contains(pb.kind) && pa.side != pb.side {
+                    key = [name(pa), name(pb)].sorted().joined(separator: "|")
+                    margin += s.legCollisionMargin
+                } else if arm.contains(pa.kind) || arm.contains(pb.kind) {
+                    let (x, y) = arm.contains(pa.kind) ? (pa, pb) : (pb, pa)
+                    if y.kind == "trunk" { key = name(x) + "|trunk"; armOnly = true }
+                    else if leg.contains(y.kind) || y.kind == "hip" { key = name(x) + "|legs"; armOnly = true }
+                    else if arm.contains(y.kind) && y.side != x.side { key = [name(x), name(y)].sorted().joined(separator: "|") }
+                }
+                guard let key, RobotGeometry.penetration(ca, rest[a], cb, rest[b]) < -margin else { continue }
+                if groups[key] == nil { order.append(key); groups[key] = ([], margin, armOnly) }
+                groups[key]!.pairs.append((a, b))
+            }
+            // The legs' rows first: a solve may use those alone (`armCollision: false`).
+            let all = order.map { groups[$0]! }
+            let legs = all.filter { row in row.pairs.allSatisfy { RobotGeometry.isLegPair(robot, $0.0, $0.1) } }
+            rows = legs + all.filter { row in !row.pairs.allSatisfy { RobotGeometry.isLegPair(robot, $0.0, $0.1) } }
+            guard rows.count <= Self.maxCollisionRows else {
+                throw ComputeError(message: "\(rows.count) self-collision rows exceed retarget_ik_group's \(Self.maxCollisionRows)")
             }
         }
-        collisionPairs = pairs
+        collisionRows = rows
+        legCollisionRows = rows.filter { row in row.pairs.allSatisfy { RobotGeometry.isLegPair(robot, $0.0, $0.1) } }.count
         if cooperative {   // dynamics inputs exist only in the cooperative kernel
             model["linkCom"] = try device.makeBuffer(links.map { l -> SIMD4<Float> in
                 let c = l.inertial?.centerOfMass ?? .zero
@@ -143,7 +182,17 @@ public final class RetargetSolver {
                                                                        : [SIMD4<Float>](repeating: .zero, count: 8))
             func f4(_ v: Vec3, _ w: Double) -> SIMD4<Float> { SIMD4(Float(v.x), Float(v.y), Float(v.z), Float(w)) }
             let outer = geometry?.outerCapsules ?? [Capsule?](repeating: nil, count: links.count)
-            model["collisionPairs"] = try device.makeBuffer(pairs.isEmpty ? [SIMD2<Int32>(0, 0)] : pairs.map { SIMD2(Int32($0.0), Int32($0.1)) })
+            let flat = rows.flatMap(\.pairs)
+            model["collisionPairs"] = try device.makeBuffer(flat.isEmpty ? [SIMD2<Int32>(0, 0)] : flat.map { SIMD2(Int32($0.0), Int32($0.1)) })
+            var first: Int32 = 0
+            model["collisionRowRange"] = try device.makeBuffer(rows.isEmpty ? [SIMD2<Int32>(0, 0)] : rows.map { row -> SIMD2<Int32> in
+                defer { first += Int32(row.pairs.count) }
+                return SIMD2(first, Int32(row.pairs.count))
+            })
+            model["collisionRowMargin"] = try device.makeBuffer(rows.isEmpty ? [Float(0)] : rows.map { Float($0.margin) })
+            model["collisionRowArmOnly"] = try device.makeBuffer(rows.isEmpty ? [Int32(0)] : rows.map { Int32($0.armOnly ? 1 : 0) })
+            model["collisionArmDof"] = try device.makeBuffer((0..<robot.dofCount).map { d in Int32(Self.isCollisionArmDof(robot, d) ? 1 : 0) })
+            model["linkSegment"] = try device.makeBuffer(OfflineSolver.linkSegments(setup).segments)
             model["capsuleA"] = try device.makeBuffer(outer.map { c in c.map { f4($0.a, $0.radius) } ?? .zero })
             model["capsuleB"] = try device.makeBuffer(outer.map { c in c.map { f4($0.b, $0.radius) } ?? .zero })
             model["medianRadius"] = try device.makeBuffer((geometry?.capsules ?? outer).map { Float($0?.radius ?? 0) })
@@ -157,9 +206,11 @@ public final class RetargetSolver {
 
     /// Solves every clip from a cold start. `goals[clip][frame][target]`; `weights` overrides the mapping
     /// weights (pos, rot) per target, e.g. for position-only solves.
-    /// `contacts` (per clip) enables the causal dynamics term (GPU variant only).
+    /// `contacts` (per clip) enables the causal dynamics term (GPU variant only). `armCollision: false` keeps only the
+    /// legs apart (the offline warm start: the offline solver separates the arms itself, and starting it from arms
+    /// already pushed out raised its arm jerk ~20 % without fewer overlaps).
     public func solve(goals: [[[Transform]]], fps: [Double], weights: [SIMD2<Float>]? = nil,
-                      iterations: Int? = nil, contacts: [RealtimeContacts]? = nil) throws -> [RobotTrajectory] {
+                      iterations: Int? = nil, contacts: [RealtimeContacts]? = nil, armCollision: Bool = true) throws -> [RobotTrajectory] {
         let streams = goals.count, n = setup.robot.dofCount, L = setup.robot.links.count
         func zeros<V: BitwiseCopyable>(_ name: String, _ value: V, _ count: Int) throws -> DeviceBuffer {
             try scratch[name]!.upload([V](repeating: value, count: max(1, count)))
@@ -173,7 +224,7 @@ public final class RetargetSolver {
             branchQ: try scratch["stateBranchQ"]!.ensure(Float.self, count: max(1, streams * n)),
             branch: try zeros("stateBranch", Int32(0), 16 * streams))
         let solved = try run(goals: goals, fps: fps, valid: [Int32](repeating: 0, count: streams), state: state,
-                             weights: weights, iterations: iterations, contacts: contacts)
+                             weights: weights, iterations: iterations, contacts: contacts, armCollision: armCollision)
         return goals.indices.map { c in
             RobotTrajectory(fps: fps[c], root: solved[c].map(\.root), q: solved[c].map(\.q), cost: solved[c].map(\.cost))
         }
@@ -194,10 +245,10 @@ public final class RetargetSolver {
     /// Device copies of `factorStructure` per (weights, dynamics), built on first use.
     var structures: [[Float]: DeviceBuffer] = [:]
 
-    func structureBuffer(weights w: [SIMD2<Float>], dynamics: Bool) throws -> DeviceBuffer {
-        let key: [Float] = w.flatMap { [$0.x, $0.y] } + [dynamics ? 1 : 0]
+    func structureBuffer(weights w: [SIMD2<Float>], dynamics: Bool, collisionRows rows: Int) throws -> DeviceBuffer {
+        let key: [Float] = w.flatMap { [$0.x, $0.y] } + [dynamics ? 1 : 0, Float(rows)]
         if let buffer = structures[key] { return buffer }
-        let buffer = try device.makeBuffer(factorStructure(weights: w, dynamics: dynamics))
+        let buffer = try device.makeBuffer(factorStructure(weights: w, dynamics: dynamics, collisionRows: rows))
         structures[key] = buffer
         return buffer
     }
@@ -205,7 +256,8 @@ public final class RetargetSolver {
     /// One dispatch: every stream solves its frames in order, starting from `state` where `valid[stream]` is set
     /// (else from a cold start) and leaving its last pose there.
     func run(goals: [[[Transform]]], fps: [Double], valid: [Int32], state: StreamState, weights: [SIMD2<Float>]?,
-             iterations: Int?, contacts: [RealtimeContacts]?) throws -> [[(root: Transform, q: [Double], cost: Double)]] {
+             iterations: Int?, contacts: [RealtimeContacts]?, armCollision: Bool = true) throws -> [[(root: Transform, q: [Double], cost: Double)]] {
+        let rows = armCollision ? collisionRows.count : legCollisionRows
         let T = setup.mapping.targets.count, n = setup.robot.dofCount
         var offsets: [Int32] = [], counts: [Int32] = []
         var goalPos: [SIMD4<Float>] = [], goalRot: [SIMD4<Float>] = []
@@ -271,7 +323,7 @@ public final class RetargetSolver {
                 .buffer("soleContact", try buf("soleContact", soleContact.isEmpty ? [Float(0)] : soleContact)),
                 .buffer("linkContactRT", try buf("linkContactRT", linkContact.isEmpty ? [Float(0)] : linkContact)),
                 .buffer("streamFps", try buf("streamFps", fps.map(Float.init))),
-                .buffer("factorStructure", try structureBuffer(weights: w, dynamics: dynamics > 0)),
+                .buffer("factorStructure", try structureBuffer(weights: w, dynamics: dynamics > 0, collisionRows: rows)),
                 .buffer("stateLinkCom", state.linkCom), .buffer("stateHistory", state.history),
                 .value("dynamicsWeight", Float(dynamics)), .value("dynamicsStride", UInt32(K)),
                 .value("friction", Float(s.friction)), .value("totalMass", Float(setup.robot.totalMass)),
@@ -283,8 +335,8 @@ public final class RetargetSolver {
                 .value("branchHysteresis", Float(s.branchHysteresis)),
                 .value("branchKeep", UInt32(max(1, Int((s.branchKeep * rate).rounded())))),
                 .value("branchDwell", UInt32(max(1, Int((s.branchDwell * rate).rounded())))),
-                .value("numCollisionPairs", UInt32(collisionPairs.count)), .value("collisionWeight", Float(s.collision)),
-                .value("collisionMargin", Float(s.collisionMargin)), .value("collisionBand", Float(s.collisionBand)),
+                .value("numCollisionRows", UInt32(rows)), .value("collisionWeight", Float(s.collision)),
+                .value("collisionBand", Float(s.collisionBand)),
             ]
             if device.backend == .metal {
                 // The dense Jacobian, in device memory on Metal (retarget_ik_group.slang: GJ, JACOBIAN_SIZE).
@@ -310,7 +362,7 @@ public final class RetargetSolver {
     /// laid out as `factorStructure` in `Kernels/retarget_ik_group.slang` reads it: a 9-word header (pair count,
     /// offsets of pairs, column masks, elimination positions, factor column starts, columns, row starts, rows; the
     /// factor entry count), then the arrays. The same algorithm the kernel used to run on one lane.
-    func factorStructure(weights w: [SIMD2<Float>], dynamics: Bool) -> [UInt32] {
+    func factorStructure(weights w: [SIMD2<Float>], dynamics: Bool, collisionRows count: Int) -> [UInt32] {
         let n = setup.robot.dofCount, nv = 6 + n, T = setup.mapping.targets.count
         let dofOfLink = setup.robot.links.map { $0.dofIndex ?? -1 }
         var mask = [UInt64](repeating: 0, count: nv)
@@ -323,18 +375,21 @@ public final class RetargetSolver {
             }
             if dynamics { mask[a] |= 3 << UInt64(2 * T) }
         }
-        // Leg collision rows from row 6 T + 6, three pairs per triple: the root rotation and the joints above
-        // either link.
+        // Self-collision rows from row 6 T + 6, three per triple: the root rotation and the joints above the links
+        // of the row's pairs.
         let parents = setup.robot.links.map(\.parent)
+
         func dofsAbove(_ link: Int) -> Set<Int> {
             var out = Set<Int>(), i: Int? = link
             while let k = i { if dofOfLink[k] >= 0 { out.insert(dofOfLink[k]) }; i = parents[k] }
             return out
         }
-        for (p, pair) in collisionPairs.enumerated() {
-            let bit = UInt64(1) << UInt64(2 * T + 2 + p / 3)
+        for (r, row) in collisionRows.prefix(count).enumerated() {
+            let bit = UInt64(1) << UInt64(2 * T + 2 + r / 3)
             for a in 3..<6 { mask[a] |= bit }
-            for d in dofsAbove(pair.0).union(dofsAbove(pair.1)) { mask[6 + d] |= bit }
+            for (x, y) in row.pairs {
+                for d in dofsAbove(x).union(dofsAbove(y)) where !row.armOnly || Self.isCollisionArmDof(setup.robot, d) { mask[6 + d] |= bit }
+            }
         }
         var pairs: [UInt32] = []
         for a in 0..<nv { for b in a..<nv where mask[a] & mask[b] != 0 { pairs.append(UInt32(a | (b << 8))) } }

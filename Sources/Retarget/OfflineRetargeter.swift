@@ -48,7 +48,7 @@ public final class OfflineRetargeter {
             goals: pieces.map { Array(clips[$0.clip].goals[$0.warm..<$0.end]) }, fps: pieces.map { clips[$0.clip].fps },
             contacts: pieces.map { p in
                 RealtimeContacts(sole: Array(contacts[p.clip].sole[p.warm..<p.end]), link: Array(contacts[p.clip].link[p.warm..<p.end]))
-            })
+            }, armCollision: false)
         return clips.indices.map { c in
             var root: [Transform] = [], q: [[Double]] = [], cost: [Double] = []
             for (p, piece) in pieces.enumerated() where piece.clip == c {

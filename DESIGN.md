@@ -1120,6 +1120,19 @@ retargeter/
     back for the person, 13 cm for the robot) still overlaps 2.9 cm in realtime; neither weight nor margin moves it.
     The validator now judges the legs on their own (`self_collision_legs_max`, reject over 1.5 cm) instead of the
     3 cm general bound, so such a clip is rejected.
+  - Arms too (same day, user's request). Realtime hands went into the torso and the hips beside them on 17 of the 19
+    clips (up to 7.1 cm, 1,797 frames). The realtime collision rows now join body parts, not links: per side upper
+    arm, forearm, hand, hip, thigh, shin, foot, and the trunk; rows for a leg against the other leg, an arm part
+    against the trunk, the legs and the other arm (~30 rows for ~150 link pairs). A row's residual is the root of its
+    pairs' summed squared barriers, the same cost as a row per pair: the deepest pair alone switched between pairs
+    and raised the arms' jerk. Arm against the body: the person's direction blended 2:1 with the robot's (as
+    offline), and only the shoulders and elbows respond. Letting the waist and legs respond made the sparse normal
+    equations nearly dense (teleop p95 3.0 -> 4.8 ms); letting the wrists respond flicked the hand 0.5 rad in 0.1 s
+    on contact. Result: arm overlaps on 4 clips, at most 2.5 cm, 44 frames; tracking 0.0223 -> 0.0239, skate
+    unchanged, teleop p95 3.6 ms (lag 40 ms: 68). Cost: arm jerk median +19 % (825 -> 980), and one-frame arm
+    reversals 11 -> 32 frames of 14,788 where a push sets in; weights 30-50 and a 5 cm band were no better overall.
+    The offline warm start keeps the leg rows only (`armCollision: false`): starting offline from arms already
+    pushed out raised its arm jerk ~20 % with no fewer overlaps (offline separates the arms itself).
 
 ## 15. Open questions
 

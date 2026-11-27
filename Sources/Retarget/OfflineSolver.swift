@@ -103,39 +103,7 @@ public final class OfflineSolver {
         }
         let pairs = candidates.filter { !isHandPair($0.0, $0.1) }
         handPairs = candidates.filter { isHandPair($0.0, $0.1) }.map { leftHand.contains($0.0) ? $0 : ($0.1, $0.0) }
-        // Shoulder, elbow and hand position targets per side (the kernel uses the hands').
-        let targets = setup.mapping.targets
-        func target(_ human: String) -> Int32 {
-            Int32(targets.indices.first { targets[$0].human == human && targets[$0].positionWeight > 0 } ?? -1)
-        }
-        armTargets = ["LeftArm", "LeftForeArm", "LeftHand", "RightArm", "RightForeArm", "RightHand"].map(target)
-        // Limb links and the human segment each stands for. Arms: shoulder (pitch / roll links) the shoulder point,
-        // upper arm (shoulder-yaw link) shoulder -> elbow, forearm (elbow link) elbow -> hand, hand links the hand
-        // point. Legs: hip (pitch / roll links) the hip point, thigh (hip-yaw link) hip -> knee, shin (knee link)
-        // knee -> ankle. Pelvis: the hips point.
-        let armTargets = self.armTargets
-        let legTargets = ["LeftLeg", "LeftShin", "LeftFoot", "RightLeg", "RightShin", "RightFoot"].map(target)
-        let hips = target(setup.mapping.rootHuman)
-        linkSegment = links.indices.map { l -> SIMD4<Int32> in
-            let name = links[l].name
-            if name == setup.mapping.rootRobot { return hips >= 0 ? SIMD4(hips, hips, 0, 0) : SIMD4(-1, -1, 0, 0) }
-            for (side, base) in [("left_", 0), ("right_", 3)] where name.hasPrefix(side) {
-                let (s, e, h) = (armTargets[base], armTargets[base + 1], armTargets[base + 2])
-                if s >= 0, e >= 0, h >= 0 {
-                    if name.contains("shoulder_yaw") { return SIMD4(s, e, 1, 0) }
-                    if name.contains("shoulder") { return SIMD4(s, s, 1, 0) }
-                    if name.contains("elbow") { return SIMD4(e, h, 1, 0) }
-                    if name.contains("wrist") || name.contains("hand") { return SIMD4(h, h, 1, 0) }
-                }
-                let (p, k, a) = (legTargets[base], legTargets[base + 1], legTargets[base + 2])
-                if p >= 0, k >= 0, a >= 0 {
-                    if name.contains("hip_yaw") { return SIMD4(p, k, 0, 0) }
-                    if name.contains("hip") { return SIMD4(p, p, 0, 0) }
-                    if name.contains("knee") { return SIMD4(k, a, 0, 0) }
-                }
-            }
-            return SIMD4(-1, -1, 0, 0)
-        }
+        (armTargets, linkSegment) = Self.linkSegments(setup)
         pairCount = pairs.count
         collisionPairsForDiagnostics = pairs
         soleHeel = geometry.soles.map { foot in
@@ -201,6 +169,45 @@ public final class OfflineSolver {
             "goalPos", "goalRot", "soleAnchor", "linkGroundContact", "trajLinkCom", "contactPoint", "frameFps", "contactLambda",
             "trajSole", "trajPatch",
         ]).map { ($0, ScratchBuffer(device: device)) })
+    }
+
+    /// Per link, the human segment it stands for (first and last position target, 1: arm / 0: body; -1: none), and
+    /// the shoulder, elbow and hand position targets per side: the separation direction of self-collision pairs with
+    /// an arm follows the person's segments (both solvers).
+    public static func linkSegments(_ setup: RetargetSetup) -> (armTargets: [Int32], segments: [SIMD4<Int32>]) {
+        // Shoulder, elbow and hand position targets per side (the kernel uses the hands').
+        let links = setup.robot.links, targets = setup.mapping.targets
+        func target(_ human: String) -> Int32 {
+            Int32(targets.indices.first { targets[$0].human == human && targets[$0].positionWeight > 0 } ?? -1)
+        }
+        let armTargets: [Int32] = ["LeftArm", "LeftForeArm", "LeftHand", "RightArm", "RightForeArm", "RightHand"].map(target)
+        // Limb links and the human segment each stands for. Arms: shoulder (pitch / roll links) the shoulder point,
+        // upper arm (shoulder-yaw link) shoulder -> elbow, forearm (elbow link) elbow -> hand, hand links the hand
+        // point. Legs: hip (pitch / roll links) the hip point, thigh (hip-yaw link) hip -> knee, shin (knee link)
+        // knee -> ankle. Pelvis: the hips point.
+        let legTargets = ["LeftLeg", "LeftShin", "LeftFoot", "RightLeg", "RightShin", "RightFoot"].map(target)
+        let hips = target(setup.mapping.rootHuman)
+        let linkSegment = links.indices.map { l -> SIMD4<Int32> in
+            let name = links[l].name
+            if name == setup.mapping.rootRobot { return hips >= 0 ? SIMD4(hips, hips, 0, 0) : SIMD4(-1, -1, 0, 0) }
+            for (side, base) in [("left_", 0), ("right_", 3)] where name.hasPrefix(side) {
+                let (s, e, h) = (armTargets[base], armTargets[base + 1], armTargets[base + 2])
+                if s >= 0, e >= 0, h >= 0 {
+                    if name.contains("shoulder_yaw") { return SIMD4(s, e, 1, 0) }
+                    if name.contains("shoulder") { return SIMD4(s, s, 1, 0) }
+                    if name.contains("elbow") { return SIMD4(e, h, 1, 0) }
+                    if name.contains("wrist") || name.contains("hand") { return SIMD4(h, h, 1, 0) }
+                }
+                let (p, k, a) = (legTargets[base], legTargets[base + 1], legTargets[base + 2])
+                if p >= 0, k >= 0, a >= 0 {
+                    if name.contains("hip_yaw") { return SIMD4(p, k, 0, 0) }
+                    if name.contains("hip") { return SIMD4(p, p, 0, 0) }
+                    if name.contains("knee") { return SIMD4(k, a, 0, 0) }
+                }
+            }
+            return SIMD4(-1, -1, 0, 0)
+        }
+        return (armTargets, linkSegment)
     }
 
     /// Wall-clock time of the last solve.

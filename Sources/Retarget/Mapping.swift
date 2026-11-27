@@ -51,12 +51,13 @@ public struct RetargetMapping: Sendable {
         public var branchHysteresis = 0.5
         public var branchDwell = 0.2
         public var branchKeep = 1.0
-        /// Self-collision between the legs (GPU solver; `Kernels/retarget_ik_group.slang`): one row per left-right
-        /// leg link pair, kept `collisionMargin` (m) apart with a barrier of this weight that sets in over
-        /// `collisionBand` before it; 0: off. The realtime solve had none, and in side steps and crossovers it
-        /// followed the person's feet into each other (scaled spacing 0-3 cm).
+        /// Self-collision (GPU solver; `Kernels/retarget_ik_group.slang`): the legs against each other and the arms
+        /// against the trunk, the legs and the other arm, kept `collisionMargin` (m; the legs `legCollisionMargin`
+        /// more) apart with a barrier of this weight that sets in over `collisionBand` before it; 0: off. The
+        /// realtime solve had none: side steps put the feet into each other, swinging hands went 7 cm into the torso.
         public var collision = 0.0
         public var collisionMargin = 0.0
+        public var legCollisionMargin = 0.0
         public var collisionBand = 0.03
     }
 
@@ -190,6 +191,7 @@ public struct RetargetMapping: Sendable {
             solver.collision = s["collision"]?.double ?? solver.collision
             solver.collisionMargin = s["collision_margin"]?.double ?? solver.collisionMargin
             solver.collisionBand = s["collision_band"]?.double ?? solver.collisionBand
+            solver.legCollisionMargin = s["leg_collision_margin"]?.double ?? solver.legCollisionMargin
         }
         var offline = Offline()
         if let o = json["offline"] {
