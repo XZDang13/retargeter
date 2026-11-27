@@ -39,15 +39,13 @@ struct RealtimeParams
     StructuredBuffer<int> targetArm;           // [numTargets] the arm a target belongs to (0: none)
     RWStructuredBuffer<float> stateBranchQ;    // [stream * numDofs] the branch being blended in (arm dofs)
     RWStructuredBuffer<int> stateBranch;       // [stream * 16] per arm: active, blend position, idle, direction, evidence
-    uint branchInterval;
+    // Per stream, its frame-rate-dependent timings in frames (a batch may mix frame rates): the dynamics stride K
+    // (0: no dynamics rows for this stream), then branchInterval, branchBlend (0: off), branchKeep, branchDwell.
+    StructuredBuffer<uint> streamTiming;      // [stream * 5]
     float branchError;
     uint branchIterations;
-    uint branchBlend;
     float branchHysteresis;
-    uint branchKeep;
-    uint branchDwell;
     float dynamicsWeight;
-    uint dynamicsStride;
     float friction;
     float totalMass;
     uint contactIterations;
@@ -344,6 +342,12 @@ float3 rtStoredCom(uint stream, int frameNumber, uint link)
     return rt.stateLinkCom[(stream * HISTORY + slot) * ik.numLinks + link].xyz;
 }
 
+uint rtDynamicsStride(uint s) { return rt.streamTiming[s * 5]; }
+uint rtBranchInterval(uint s) { return rt.streamTiming[s * 5 + 1]; }
+uint rtBranchBlend(uint s) { return rt.streamTiming[s * 5 + 2]; }
+uint rtBranchKeep(uint s) { return rt.streamTiming[s * 5 + 3]; }
+uint rtBranchDwell(uint s) { return rt.streamTiming[s * 5 + 4]; }
+
 bool rtAncestor(uint ancestor, uint link)
 {
     uint2 mask = rt.linkAncestors[link];
@@ -353,9 +357,9 @@ bool rtAncestor(uint ancestor, uint link)
 /// Dynamics rows (6 from `row0`) of the current frame; zero when the history is too short or disabled.
 void dynamicsRows(uint stream, uint frame, int history, uint lane, uint nv, uint row0)
 {
-    int K = int(rt.dynamicsStride);
-    bool valid = rt.dynamicsWeight > 0.0 && history >= 2 * K;
-    float rate = rt.streamFps[stream] / float(K);
+    int K = int(rtDynamicsStride(stream));
+    bool valid = rt.dynamicsWeight > 0.0 && K > 0 && history >= 2 * K;
+    float rate = rt.streamFps[stream] / float(max(K, 1));
     float mg = rt.totalMass * 9.81;
     for (uint i = lane; i < ik.numLinks; i += GROUP)
     {
@@ -821,7 +825,7 @@ bool branchSwitch(uint s, uint frame, int history, uint lane, uint nv, uint rowD
         float costMain = gArmMain[arm - 1].x;
         if (gBranch[b0] == 0)
         {
-            if (rt.branchInterval == 0 || uint(history) % rt.branchInterval != 0 || gArmMain[arm - 1].y <= rt.branchError)
+            if (rtBranchInterval(s) == 0 || uint(history) % rtBranchInterval(s) != 0 || gArmMain[arm - 1].y <= rt.branchError)
                 continue;
             saveMain(lane);
             for (uint j = lane; j < n; j += GROUP)
@@ -863,7 +867,7 @@ bool branchSwitch(uint s, uint frame, int history, uint lane, uint nv, uint rowD
                 gBranch[b0 + 1] = 0;
                 gBranch[b0 + 2] = 0;
                 gBranch[b0 + 3] = clear ? 1 : 0;
-                gBranch[b0 + 4] = clear ? int(rt.branchDwell) : 0;
+                gBranch[b0 + 4] = clear ? int(rtBranchDwell(s)) : 0;
             }
         }
         for (uint j = lane; j < n; j += GROUP)
@@ -886,16 +890,16 @@ bool branchSwitch(uint s, uint frame, int history, uint lane, uint nv, uint rowD
             evidence = min(evidence, 0) - 1;
         else
             evidence = 0;
-        if (evidence >= int(rt.branchDwell))
+        if (evidence >= int(rtBranchDwell(s)))
             dir = 1;
-        else if (evidence <= -int(rt.branchDwell))
+        else if (evidence <= -int(rtBranchDwell(s)))
             dir = -1;
         // At half speed while the person is airborne: the blend swings the arm through up to 3 rad, and in flight
         // nothing supplies the angular momentum that takes (reach_jump_R_002__A213: residual 1.0 m·g at full speed).
-        p = clamp(p + (airborne && history % 2 != 0 ? 0 : dir), 0, int(rt.branchBlend));
-        bool swapped = uint(p) >= rt.branchBlend;
+        p = clamp(p + (airborne && history % 2 != 0 ? 0 : dir), 0, int(rtBranchBlend(s)));
+        bool swapped = uint(p) >= rtBranchBlend(s);
         idle = p == 0 && dir <= 0 ? idle + 1 : 0;
-        float x = float(p) / float(rt.branchBlend);
+        float x = float(p) / float(rtBranchBlend(s));
         weight[arm - 1] = x * x * (3.0 - 2.0 * x);
         swap[arm - 1] = swapped;
         any = true;
@@ -906,7 +910,7 @@ bool branchSwitch(uint s, uint frame, int history, uint lane, uint nv, uint rowD
             gBranch[b0 + 2] = idle;
             gBranch[b0 + 3] = swapped ? -1 : dir;
             gBranch[b0 + 4] = swapped ? 0 : evidence;
-            if ((p == 0 && gKeep != 0) || uint(idle) >= rt.branchKeep)
+            if ((p == 0 && gKeep != 0) || uint(idle) >= rtBranchKeep(s))
                 gBranch[b0] = 0;
         }
         groupSync();
@@ -968,7 +972,7 @@ void solveGroup(uint3 gid: SV_GroupID, uint3 gtid: SV_GroupThreadID)
         }
     }
     if (lane < 16)
-        gBranch[lane] = rt.branchBlend > 0 && ik.stateValid[s] != 0 ? rt.stateBranch[s * 16 + lane] : 0;
+        gBranch[lane] = rtBranchBlend(s) > 0 && ik.stateValid[s] != 0 ? rt.stateBranch[s * 16 + lane] : 0;
     groupSync();
 
     setupShared(lane, nv);
@@ -986,7 +990,7 @@ void solveGroup(uint3 gid: SV_GroupID, uint3 gtid: SV_GroupThreadID)
         float frameSmoothness = cold ? 0.0 : ik.smoothness;
 
         gaussNewton(s, frame, frameIterations, frameSmoothness, cold ? 0 : history, lane, nv, rowDynamics);
-        bool blended = rt.branchBlend > 0 && !cold && branchSwitch(s, frame, history, lane, nv, rowDynamics);
+        bool blended = rtBranchBlend(s) > 0 && !cold && branchSwitch(s, frame, history, lane, nv, rowDynamics);
         if (blended)
         {
             // gQ holds the output pose now: its link poses and tracking rows for the CoM ring and the cost.
@@ -1029,6 +1033,6 @@ void solveGroup(uint3 gid: SV_GroupID, uint3 gtid: SV_GroupThreadID)
         for (uint j = 0; j < n; j++)
             ik.stateQ[s * n + j] = gQ[j];
     }
-    if (lane < 16 && rt.branchBlend > 0)
+    if (lane < 16 && rtBranchBlend(s) > 0)
         rt.stateBranch[s * 16 + lane] = gBranch[lane];
 }

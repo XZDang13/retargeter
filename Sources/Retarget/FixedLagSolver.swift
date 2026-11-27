@@ -81,7 +81,7 @@ public final class FixedLagSolver {
         streams = [Stream?](repeating: nil, count: slots)
         scratch = Dictionary(uniqueKeysWithValues: [
             "windowFrames", "frameRange", "trajRootPos", "trajRootRot", "trajQ", "outCostOffline", "goalPos", "goalRot",
-            "soleAnchor", "linkGroundContact", "frameFps", "trajLinkCom", "contactPoint", "contactLambda", "features",
+            "soleAnchor", "linkGroundContact", "frameFps", "frameStride", "trajLinkCom", "contactPoint", "contactLambda", "features",
             "referenceRootPos", "referenceRootRot", "referenceQ",
         ].map { ($0, ScratchBuffer(device: offline.device)) })
     }
@@ -172,12 +172,10 @@ public final class FixedLagSolver {
         var goalPos: [SIMD4<Float>] = [], goalRot: [SIMD4<Float>] = [], ground: [Float] = [], fps: [Float] = []
         var anchors: [SIMD4<Float>] = [], linkCom: [SIMD4<Float>] = [], contacts: [SIMD4<Float>] = [], lambda: [Float] = []
         var referenceRootPos: [SIMD4<Float>] = [], referenceRootRot: [SIMD4<Float>] = [], referenceQ: [Float] = []
-        var stride = 0
+        var strides: [UInt32] = []
         for slot in ticking {
             var s = streams[slot]!
-            let K = max(1, Int((o.dynamicsStride * s.fps).rounded()))
-            if stride == 0 { stride = K }
-            precondition(K == stride, "fixed-lag streams solved together need the same frame rate")
+            let K = OfflineSolver.dynamicsStride(o.dynamicsStride, fps: s.fps)   // per stream: rates may differ
             // Context: the dynamics stencil reaches t ± 2K (the smoothness rows t ± 2).
             let end = s.count, solved = max(s.base, s.emitted), first = max(s.base, solved - (2 * K + 2))
             let solvedAnchors = stanceAnchors(s, frames: solved..<end)
@@ -211,6 +209,7 @@ public final class FixedLagSolver {
             goalRot += s.goalRot[(lo * T)..<(hi * T)]
             ground += groundWeights(s, frames: first..<end).map { $0 * Float(o.contact) }
             fps += [Float](repeating: Float(s.fps), count: hi - lo)
+            strides += [UInt32](repeating: UInt32(K), count: hi - lo)
             anchors += [SIMD4<Float>](repeating: .zero, count: (solved - first) * 8) + solvedAnchors
         }
         let frames = rootPos.count
@@ -223,8 +222,9 @@ public final class FixedLagSolver {
         let cost = try scratch["outCostOffline"]!.ensure(Float.self, count: frames)
         let com = try buf("trajLinkCom", linkCom), forces = try buf("contactLambda", lambda)
         let features = try scratch["features"]!.ensure(SIMD4<Float>.self, count: frames * P)   // not written (writeFeatures 0)
-        var arguments = try offline.constantArguments(stride: stride, window: w.dynamics)
+        var arguments = try offline.constantArguments(window: w.dynamics)
         arguments += [
+            .buffer("frameStride", try buf("frameStride", strides)),
             .buffer("frameRange", try buf("frameRange", frameRange)),
             .buffer("trajRootPos", rp), .buffer("trajRootRot", rr), .buffer("trajQ", q), .buffer("outCostOffline", cost),
             .buffer("goalPos", try buf("goalPos", goalPos)), .buffer("goalRot", try buf("goalRot", goalRot)),

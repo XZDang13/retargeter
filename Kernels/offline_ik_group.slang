@@ -20,7 +20,7 @@
 // contacts) through friction pyramids. The contact forces are re-solved in the kernel (non-negative least
 // squares by coordinate descent) at every step; the residual wrench (F / mg, N / (mg l)) is penalised, with
 // the contact forces held fixed for the Jacobian (the gradient of the squared distance to the cone).
-// Accelerations use frames s ± K (K = dynamicsStride, ~25 ms: the band the validator judges); frame t's
+// Accelerations use frames s ± K (K = frameStride, ~25 ms per clip: the band the validator judges); frame t's
 // joints move the link CoMs of frame t, which enter the accelerations of s = t-K, t, t+K.
 import retarget_ik_common;
 
@@ -111,7 +111,8 @@ struct OfflineParams
     float friction;
     float totalMass;
     uint contactIterations;
-    uint dynamicsStride;    // K: dynamics accelerations use frames t ± K (frames are coloured mod 2K + 1)
+    StructuredBuffer<uint> frameStride;   // [frame] K, per clip: dynamics accelerations use frames t ± K (a clip's
+                                          // frames are coloured mod 2K + 1)
     uint forceFree;         // 1: force-free CoM support terms instead of the contact-force solve
     int2 smoothLinks;       // links whose position acceleration is penalised (hands), -1: none
     float linkAccelerationWeight;
@@ -347,11 +348,11 @@ float2 segmentParameters(float3 p1, float3 q1, float3 p2, float3 q2)
 }
 
 
-/// Link CoMs of the slots s = t + (k-1) K (k = 0..2, K = dynamicsStride), frame t's accelerations, and each
+/// Link CoMs of the slots s = t + (k-1) K (k = 0..2, K = frameStride), frame t's accelerations, and each
 /// valid slot's gravito-inertial wrench (a slot needs both neighbours s ± K inside the clip).
 void dynamicsKinematics(uint frame, int2 range, uint lane)
 {
-    int f = int(frame), K = int(ofl.dynamicsStride);
+    int f = int(frame), K = int(ofl.frameStride[frame]);
     float rate = ofl.frameFps[frame] / float(K);
     float fps2 = rate * rate;
     bool hasM1 = f - K >= range.x, hasP1 = f + K < range.y;
@@ -502,7 +503,7 @@ void dynamicsResidual(uint frame, uint k)
         dResForce[k] = float3(0, 0, 0);
         return;
     }
-    uint s = uint(int(frame) + (int(k) - 1) * int(ofl.dynamicsStride));
+    uint s = uint(int(frame) + (int(k) - 1) * int(ofl.frameStride[frame]));
     float mg = ofl.totalMass * 9.81;
     float3 com = dCom[k];
     // Wrench rows (contact-force solve, or flight in either mode): residual F / mg, N / (mg l).
@@ -641,7 +642,7 @@ void buildDynamicsRows(uint frame, uint lane, uint nv, uint row0)
     if (lane < 3)
         dynamicsResidual(frame, lane);
     GroupMemoryBarrierWithGroupSync();
-    float fps = ofl.frameFps[frame] / float(ofl.dynamicsStride);
+    float fps = ofl.frameFps[frame] / float(ofl.frameStride[frame]);
     float w = ofl.dynamicsWeight * ofl.constraintScale;
     float mg = ofl.totalMass * 9.81;
     for (uint col = lane; col < nv; col += O_GROUP)
@@ -1192,7 +1193,7 @@ void solveFrame(uint frame, uint lane, bool finalRows)
             if (ofl.accelerationLimitWeight > 0.0)
             {
                 // Second differences centred at c = t - K, t, t + K (frame t's coefficient 1, -2, 1).
-                int K = int(ofl.dynamicsStride);
+                int K = int(ofl.frameStride[frame]);
                 float dt2 = float(K * K) / (ofl.frameFps[frame] * ofl.frameFps[frame]);
                 for (int k = -1; k <= 1; k++)
                 {

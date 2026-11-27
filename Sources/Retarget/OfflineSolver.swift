@@ -166,7 +166,7 @@ public final class OfflineSolver {
                      "offline kernel limits: 40 links, 30 dofs, 18 targets")
         scratch = Dictionary(uniqueKeysWithValues: ((0..<Self.maxColors).map { "frameList\($0)" } + [
             "frameRange", "accelerationLimit", "trajRootPos", "trajRootRot", "trajQ", "outCostOffline",
-            "goalPos", "goalRot", "soleAnchor", "linkGroundContact", "trajLinkCom", "contactPoint", "frameFps", "contactLambda",
+            "goalPos", "goalRot", "soleAnchor", "linkGroundContact", "trajLinkCom", "contactPoint", "frameFps", "frameStride", "contactLambda",
             "trajSole", "trajPatch",
         ]).map { ($0, ScratchBuffer(device: device)) })
     }
@@ -218,23 +218,28 @@ public final class OfflineSolver {
         let robot = setup.robot, o = setup.mapping.offline, s = setup.mapping.solver
         let T = setup.mapping.targets.count, n = robot.dofCount, L = robot.links.count
         var offsets: [Int] = []
-        // Dynamics accelerations over frames t ± K, K ≈ dynamics_stride seconds; colours: 2K + 1.
-        let stride = max(1, Int((o.dynamicsStride * (clips.first?.fps ?? 120)).rounded()))
-        let colors = min(2 * stride + 1, Self.maxColors - 1)   // odd, ≤ the scratch lists
+        // Dynamics accelerations over frames t ± K, K ≈ dynamics_stride seconds at the clip's own rate (a batch may
+        // mix frame rates; each clip solves as it would alone); a clip's frames are coloured mod 2K + 1, and the
+        // sweep dispatches as many colours as the clip that needs the most.
+        let strides = clips.map { Self.dynamicsStride(o.dynamicsStride, fps: $0.fps) }
+        let colors = strides.map { min(2 * $0 + 1, Self.maxColors - 1) }.max() ?? 1   // odd, ≤ the scratch lists
         var frameRange: [SIMD2<Int32>] = [], lists = [[Int32]](repeating: [], count: colors)
+        var frameStride: [UInt32] = []
         var rootPos: [SIMD4<Float>] = [], rootRot: [SIMD4<Float>] = [], qs: [Float] = []
         var goalPos: [SIMD4<Float>] = [], goalRot: [SIMD4<Float>] = [], contact: [Float] = []
         var frameFps: [Float] = [], linkCom: [SIMD4<Float>] = []
         // Joint acceleration limits per frame: effort-limited at the warm-start pose (the validator judges each frame
         // at its own pose), times the margin.
         var accelerationLimit: [Float] = []
-        for clip in clips {
+        for (clip, stride) in zip(clips, strides) {
             let first = rootPos.count
             offsets.append(first)
+            let clipColors = min(2 * stride + 1, Self.maxColors - 1)
             let contactWeights = Self.rampedContact(clip.linkContact, ramp: o.contactRamp * clip.fps)
             for f in 0..<clip.goals.count {
                 frameRange.append(SIMD2(Int32(first), Int32(first + clip.goals.count)))
-                lists[f % colors].append(Int32(first + f))
+                lists[f % clipColors].append(Int32(first + f))
+                frameStride.append(UInt32(stride))
                 rootPos.append(clip.initial.root[f].translation.device)
                 rootRot.append(clip.initial.root[f].rotation.device)
                 qs += clip.initial.q[f].map(Float.init)
@@ -256,8 +261,9 @@ public final class OfflineSolver {
         func buf<V: BitwiseCopyable>(_ name: String, _ values: [V]) throws -> DeviceBuffer { try scratch[name]!.upload(values) }
         let rp = try buf("trajRootPos", rootPos), rr = try buf("trajRootRot", rootRot), q = try buf("trajQ", qs)
         let cost = try scratch["outCostOffline"]!.ensure(Float.self, count: frames)
-        var arguments = try constantArguments(stride: stride)
+        var arguments = try constantArguments()
         arguments += [
+            .buffer("frameStride", try buf("frameStride", frameStride.isEmpty ? [UInt32(1)] : frameStride)),
             .buffer("frameRange", try buf("frameRange", frameRange)),
             .buffer("trajRootPos", rp), .buffer("trajRootRot", rr), .buffer("trajQ", q), .buffer("outCostOffline", cost),
             .buffer("goalPos", try buf("goalPos", goalPos)), .buffer("goalRot", try buf("goalRot", goalRot)),
@@ -303,10 +309,10 @@ public final class OfflineSolver {
     }
 
     /// Kernel arguments that do not depend on the frames: the model, the weights and the per-link / per-column
-    /// tables; built once per dynamics stride.
+    /// tables. The per-frame dynamics stride (`frameStride`, see `dynamicsStride(_:fps:)`) is the caller's.
     /// `window`: the dynamics weight of a fixed-lag window (FixedLagSolver), in place of `offline.dynamics`.
-    func constantArguments(stride: Int, window: Double? = nil) throws -> [KernelArgument] {
-        let key = "\(stride) \(window.map { "\($0)" } ?? "-")"
+    func constantArguments(window: Double? = nil) throws -> [KernelArgument] {
+        let key = window.map { "\($0)" } ?? "-"
         if let cached = constants[key] { return cached }
         let robot = setup.robot, o = setup.mapping.offline, s = setup.mapping.solver
         let T = setup.mapping.targets.count, n = robot.dofCount, L = robot.links.count
@@ -361,7 +367,7 @@ public final class OfflineSolver {
             .value("rootAccelerationWeight", Float(o.rootAcceleration)), .value("dynamicsWeight", Float(window ?? o.dynamics)),
             .value("friction", Float(o.friction)), .value("totalMass", Float(robot.totalMass)),
             .value("contactIterations", UInt32(o.contactIterations)),
-            .value("dynamicsStride", UInt32(stride)), .value("forceFree", UInt32(o.dynamicsModel == "force_free" ? 1 : 0)), .value("maxJointStep", Float(o.maxJointStep)), .value("maxRootStep", Float(o.maxRootStep)),
+            .value("forceFree", UInt32(o.dynamicsModel == "force_free" ? 1 : 0)), .value("maxJointStep", Float(o.maxJointStep)), .value("maxRootStep", Float(o.maxRootStep)),
         ]
         arguments += modelArguments
         arguments += weightArguments
@@ -433,6 +439,9 @@ public final class OfflineSolver {
         return out
     }
     static let maxColors = 16
+
+    /// The dynamics stride K in frames: `seconds` (offline.dynamics_stride) at the clip's frame rate, at least 1.
+    static func dynamicsStride(_ seconds: Double, fps: Double) -> Int { max(1, Int((seconds * fps).rounded())) }
 
     /// Per frame of a batch (clips back to back): the world sole points (8) and the ground contact patches of the
     /// links in mapped contact, (x, y, 0, link + 1) in link order, `contactPoints` slots (w = 0: none). The sweep

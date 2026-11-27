@@ -200,7 +200,7 @@ public final class RetargetSolver {
         scratch = Dictionary(uniqueKeysWithValues: [
             "targetWeight", "streamFrameOffset", "streamFrameCount", "goalPos", "goalRot", "stateRootPos", "stateRootRot",
             "stateQ", "stateValid", "outRootPos", "outRootRot", "outQ", "outCost",
-            "soleContact", "linkContactRT", "streamFps", "stateLinkCom", "stateHistory", "stateBranchQ", "stateBranch", "jacobianScratch",
+            "soleContact", "linkContactRT", "streamFps", "streamTiming", "stateLinkCom", "stateHistory", "stateBranchQ", "stateBranch", "jacobianScratch",
         ].map { ($0, ScratchBuffer(device: device)) })
     }
 
@@ -273,6 +273,7 @@ public final class RetargetSolver {
             }
         }
         let streams = goals.count, frames = goalPos.count / T
+        precondition(fps.count == streams, "one frame rate per stream")
         // Streams without frames (idle teleop slots) start at frame 0 and leave their state as it is.
         offsets = offsets.map { min($0, Int32(max(0, frames - 1))) }
         let w = weights ?? setup.mapping.targets.map { SIMD2(Float($0.positionWeight), Float($0.rotationWeight)) }
@@ -292,10 +293,19 @@ public final class RetargetSolver {
             }
             precondition(soleContact.count == frames * 8 && linkContact.count == frames * L, "contacts must cover every frame")
         }
-        // Accelerations over frames t, t - K, t - 2K (K ≈ dynamics_stride s; the history ring holds 16 frames).
-        let rate = fps.first ?? 120
-        let K = max(1, Int((s.dynamicsStride * rate).rounded()))
-        let dynamics = contacts != nil && soles.count == 2 && 2 * K < 16 ? s.dynamics : 0
+        // Frame-rate-dependent timings, per stream (a batch may mix frame rates; each stream solves as it would
+        // alone): accelerations over frames t, t - K, t - 2K (K ≈ dynamics_stride s; the history ring holds 16
+        // frames, so a stream whose 2K does not fit gets no dynamics rows), and the arm branch-switch timings.
+        func inFrames(_ seconds: Double, _ rate: Double) -> UInt32 { UInt32(max(1, Int((seconds * rate).rounded()))) }
+        let strides = fps.map { rate -> UInt32 in
+            let K = inFrames(s.dynamicsStride, rate)
+            return 2 * K < 16 ? K : 0
+        }
+        let timing = zip(fps, strides).flatMap { rate, K -> [UInt32] in
+            [K, inFrames(s.branchInterval, rate), s.branchBlend > 0 ? inFrames(s.branchBlend, rate) : 0,
+             inFrames(s.branchKeep, rate), inFrames(s.branchDwell, rate)]
+        }
+        let dynamics = contacts != nil && soles.count == 2 && strides.contains { $0 > 0 } ? s.dynamics : 0
         let rootPosOut = try out("outRootPos", SIMD4<Float>.self, max(1, frames))
         let rootRotOut = try out("outRootRot", SIMD4<Float>.self, max(1, frames))
         let qOut = try out("outQ", Float.self, max(1, frames * n))
@@ -325,16 +335,13 @@ public final class RetargetSolver {
                 .buffer("streamFps", try buf("streamFps", fps.map(Float.init))),
                 .buffer("factorStructure", try structureBuffer(weights: w, dynamics: dynamics > 0, collisionRows: rows)),
                 .buffer("stateLinkCom", state.linkCom), .buffer("stateHistory", state.history),
-                .value("dynamicsWeight", Float(dynamics)), .value("dynamicsStride", UInt32(K)),
+                .value("dynamicsWeight", Float(dynamics)),
+                .buffer("streamTiming", try buf("streamTiming", timing.isEmpty ? [UInt32(0)] : timing)),
                 .value("friction", Float(s.friction)), .value("totalMass", Float(setup.robot.totalMass)),
                 .value("contactIterations", UInt32(s.contactIterations)),
                 .buffer("stateBranchQ", state.branchQ), .buffer("stateBranch", state.branch),
-                .value("branchInterval", UInt32(max(1, Int((s.branchInterval * rate).rounded())))),
                 .value("branchError", Float(s.branchError)), .value("branchIterations", UInt32(s.branchIterations)),
-                .value("branchBlend", UInt32(s.branchBlend > 0 ? max(1, Int((s.branchBlend * rate).rounded())) : 0)),
                 .value("branchHysteresis", Float(s.branchHysteresis)),
-                .value("branchKeep", UInt32(max(1, Int((s.branchKeep * rate).rounded())))),
-                .value("branchDwell", UInt32(max(1, Int((s.branchDwell * rate).rounded())))),
                 .value("numCollisionRows", UInt32(rows)), .value("collisionWeight", Float(s.collision)),
                 .value("collisionBand", Float(s.collisionBand)),
             ]
